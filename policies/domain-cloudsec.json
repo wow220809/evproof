@@ -114,6 +114,66 @@
         }
       ],
       "downgrade": { "claim_type": "core.secret_exposure", "verdict": "CONFIRMED" }
+    },
+    {
+      "claim_type": "container.shadowed_secret_residual",
+      "verdict": "CONFIRMED",
+      "description": "Secret deleted/whiteout-masked in an upper overlay2 layer but still residual in a lower OCI image layer",
+      "required_planes_cnf": [
+        ["container_merged"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "required_fact_predicates": [
+        {
+          "key": "secret.class",
+          "op": "eq",
+          "value": "secret",
+          "fail_code": "ERR_LEAD_NOT_SECRET",
+          "fail_message": "container.shadowed_secret_residual requires secret.class == \"secret\"",
+          "on_fail_downgrade": { "claim_type": "core.secret_exposure", "verdict": "LEAD_ONLY" }
+        },
+        {
+          "key": "overlay2.residual_in_lower_layer",
+          "op": "eq",
+          "value": true,
+          "required_plane": "container_merged",
+          "fail_code": "ERR_NOT_SHADOWED_RESIDUAL",
+          "fail_message": "overlay2.residual_in_lower_layer == true must be proven on container_merged"
+        },
+        {
+          "key": "overlay2.active_in_merged_view",
+          "op": "eq",
+          "value": false,
+          "required_plane": "container_merged",
+          "fail_code": "ERR_SECRET_STILL_ACTIVE_IN_MERGED",
+          "fail_message": "overlay2.active_in_merged_view == false must be proven on container_merged",
+          "on_fail_downgrade": { "claim_type": "core.secret_exposure", "verdict": "CONFIRMED" }
+        }
+      ],
+      "downgrade": { "claim_type": "core.secret_exposure", "verdict": "CONFIRMED" }
+    },
+    {
+      "claim_type": "secret.offline_scan_clean",
+      "verdict": "REFUTED",
+      "description": "Closed-world refutation that an offline disk or container image contains detected secrets",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged"]
+      ],
+      "allowed_strengths": ["proven_absent"],
+      "require_closed_world": true,
+      "expected_truths": ["FALSE"],
+      "required_fact_predicates": [
+        {
+          "key": "secret.detected",
+          "op": "polarity",
+          "expected_polarity": "FALSE",
+          "fail_code": "ERR_SECRET_CLEAN_FACT_MISSING",
+          "fail_message": "secret.offline_scan_clean requires secret.detected polarity FALSE"
+        }
+      ],
+      "downgrade": { "claim_type": "secret.offline_scan_clean", "verdict": "PARTIAL_NOT_FOUND" }
     }
   ]
 }

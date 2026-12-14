@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wow220809/evproof/pkg/adapter/nginxdiscovery"
+	"github.com/wow220809/evproof/pkg/adapter/secretscan"
 	"github.com/wow220809/evproof/pkg/ledger"
 	"github.com/wow220809/evproof/pkg/mcp"
 	"github.com/wow220809/evproof/pkg/verifier"
@@ -23,14 +24,16 @@ func main() {
 		ledgerPath    string
 		hmacKeyEnv    string
 		loadDomain    bool
-		nginxFindings multiFlag
-		policyFiles   multiFlag
+		nginxFindings  multiFlag
+		secretFindings multiFlag
+		policyFiles    multiFlag
 	)
 
 	flag.StringVar(&ledgerPath, "ledger", "", "optional path to existing evidence ledger JSONL file")
 	flag.StringVar(&hmacKeyEnv, "hmac-env", "", "optional env var name holding session HMAC key (fails closed if unset/empty)")
 	flag.BoolVar(&loadDomain, "domain-cloudsec", true, "load embedded domain-cloudsec policy pack")
 	flag.Var(&nginxFindings, "nginx-findings", "path to readonly-nginx-discovery findings.json (repeatable)")
+	flag.Var(&secretFindings, "secret-findings", "path to secret-scan findings .json or .json.gz (repeatable)")
 	flag.Var(&policyFiles, "policy", "path to additional policy pack JSON file (repeatable)")
 	flag.Parse()
 
@@ -59,6 +62,12 @@ func main() {
 	for _, nf := range nginxFindings {
 		if _, err := nginxdiscovery.IngestFile(l, nf); err != nil {
 			fmt.Fprintf(os.Stderr, "ingest nginx findings %s: %v\n", nf, err)
+			os.Exit(1)
+		}
+	}
+	for _, sf := range secretFindings {
+		if _, err := secretscan.IngestFile(l, sf, secretscan.Options{}); err != nil {
+			fmt.Fprintf(os.Stderr, "ingest secret findings %s: %v\n", sf, err)
 			os.Exit(1)
 		}
 	}

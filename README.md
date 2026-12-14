@@ -1,5 +1,7 @@
 # evproof
 
+English | [简体中文](./README.zh-CN.md)
+
 **Evidence IR + Deterministic Proof Verifier** for AI security investigations — built in 100% pure Go standard library (zero third-party dependencies).
 
 `evproof` physically separates **probabilistic AI exploration** from **deterministic evidence production & verdict verification**. An AI agent can propose hypotheses and submit structured `ClaimBundle`s, while a zero-LLM Proof Verifier enforces cryptographic anchor integrity, orthogonal plane admission, 4-valued epistemic logic (`TRUE` / `FALSE` / `UNKNOWN` / `CONFLICT`), witness-aware closed-world guards, and mandatory coverage-gap disclosure.

@@ -1,0 +1,203 @@
+{
+  "pack_id": "core",
+  "version": "0.2.0",
+  "description": "Built-in universal epistemic archetypes and wildcard fallback rules for evproof Proof Verifier",
+  "rules": [
+    {
+      "claim_type": "core.binary_artifact",
+      "verdict": "CONFIRMED",
+      "description": "Positive identification of a binary/component artifact or vulnerable version",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "downgrade": { "claim_type": "core.binary_artifact", "verdict": "INCONCLUSIVE" }
+    },
+    {
+      "claim_type": "core.binary_artifact",
+      "verdict": "REFUTED",
+      "description": "Closed-world refutation that a binary/component is absent or backport-patched",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime"]
+      ],
+      "allowed_strengths": ["proven_absent", "proven_present"],
+      "require_closed_world": true,
+      "expected_truths": ["FALSE"],
+      "downgrade": { "claim_type": "core.binary_artifact", "verdict": "PARTIAL_NOT_FOUND" }
+    },
+    {
+      "claim_type": "core.static_config_intent",
+      "verdict": "INTENT_ONLY",
+      "description": "Static configuration intent extracted from persisted disk or merged container view",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged"]
+      ],
+      "allowed_strengths": ["configured_intent_only", "proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE", "FALSE"],
+      "downgrade": { "claim_type": "core.static_config_intent", "verdict": "INCONCLUSIVE" }
+    },
+    {
+      "claim_type": "core.effective_runtime_cfg",
+      "verdict": "CONFIRMED",
+      "description": "Effective runtime configuration verified from live runtime or authoritative control plane",
+      "required_planes_cnf": [
+        ["host_runtime", "control_plane"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "downgrade": { "claim_type": "core.static_config_intent", "verdict": "INTENT_ONLY" }
+    },
+    {
+      "claim_type": "core.effective_runtime_cfg",
+      "verdict": "REFUTED",
+      "description": "Closed-world refutation of an effective runtime configuration",
+      "required_planes_cnf": [
+        ["host_runtime", "control_plane"]
+      ],
+      "allowed_strengths": ["proven_absent", "proven_present"],
+      "require_closed_world": true,
+      "expected_truths": ["FALSE"],
+      "downgrade": { "claim_type": "core.static_config_intent", "verdict": "INTENT_ONLY" }
+    },
+    {
+      "claim_type": "core.secret_exposure",
+      "verdict": "CONFIRMED",
+      "description": "Confirmed exposure of a real secret credential (not a standalone public lead)",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "required_fact_predicates": [
+        {
+          "key": "secret.class",
+          "op": "eq",
+          "value": "secret",
+          "fail_code": "ERR_LEAD_NOT_SECRET",
+          "fail_message": "secret_exposure=CONFIRMED requires fact secret.class == \"secret\"; standalone public identifiers must downgrade to LEAD_ONLY",
+          "on_fail_downgrade": { "claim_type": "core.secret_exposure", "verdict": "LEAD_ONLY" }
+        }
+      ],
+      "downgrade": { "claim_type": "core.secret_exposure", "verdict": "LEAD_ONLY" }
+    },
+    {
+      "claim_type": "core.secret_exposure",
+      "verdict": "LEAD_ONLY",
+      "description": "Non-secret public identifier or paired lead observed on disk/container/runtime",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "required_fact_predicates": [
+        {
+          "key": "secret.class",
+          "op": "in",
+          "values": ["lead", "secret"],
+          "fail_code": "ERR_SECRET_CLASS_MISSING",
+          "fail_message": "secret_exposure=LEAD_ONLY requires fact secret.class in [\"lead\", \"secret\"]"
+        }
+      ]
+    },
+    {
+      "claim_type": "core.risk_absent_safe",
+      "verdict": "REFUTED",
+      "description": "Closed-world safety assertion across runtime and exposure planes",
+      "required_planes_cnf": [
+        ["host_runtime"],
+        ["control_plane", "network_live"]
+      ],
+      "allowed_strengths": ["proven_absent", "proven_present"],
+      "require_closed_world": true,
+      "expected_truths": ["FALSE"],
+      "downgrade": { "claim_type": "core.risk_absent_safe", "verdict": "PARTIAL_NOT_FOUND" }
+    },
+    {
+      "claim_type": "core.public_exploitability",
+      "verdict": "CONFIRMED",
+      "description": "Public exploitability requiring artifact/config, runtime execution, and external exposure planes",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime"],
+        ["host_runtime"],
+        ["control_plane", "network_live"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "downgrade": { "claim_type": "core.static_config_intent", "verdict": "INTENT_ONLY" }
+    },
+    {
+      "claim_type": "core.public_exploitability",
+      "verdict": "REFUTED",
+      "description": "Refutation of public exploitability by closed-world falsification of at least one necessary chain link",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime", "control_plane", "network_live"]
+      ],
+      "allowed_strengths": ["proven_absent", "proven_present"],
+      "require_closed_world": true,
+      "expected_truths": ["FALSE"],
+      "downgrade": { "claim_type": "core.public_exploitability", "verdict": "PARTIAL_NOT_FOUND" }
+    },
+    {
+      "claim_type": "*",
+      "verdict": "PARTIAL_NOT_FOUND",
+      "description": "Wildcard fallback for registered claim types when negative scope is unclosed or truncated",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime", "control_plane", "network_live"]
+      ],
+      "allowed_strengths": [
+        "proven_present",
+        "proven_absent",
+        "configured_intent_only",
+        "inconclusive",
+        "not_collected",
+        "truncated"
+      ],
+      "require_closed_world": false,
+      "expected_truths": ["UNKNOWN"]
+    },
+    {
+      "claim_type": "*",
+      "verdict": "INCONCLUSIVE",
+      "description": "Wildcard fallback for registered claim types when evidence is insufficient or dynamic unknowns remain",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime", "control_plane", "network_live"]
+      ],
+      "allowed_strengths": [
+        "proven_present",
+        "proven_absent",
+        "configured_intent_only",
+        "inconclusive",
+        "not_collected",
+        "truncated"
+      ],
+      "require_closed_world": false,
+      "expected_truths": ["UNKNOWN"]
+    },
+    {
+      "claim_type": "*",
+      "verdict": "CONFLICT",
+      "description": "Wildcard fallback for registered claim types when cross-plane or multi-source evidence conflicts",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime", "control_plane", "network_live"]
+      ],
+      "allowed_strengths": [
+        "proven_present",
+        "proven_absent",
+        "configured_intent_only",
+        "inconclusive",
+        "not_collected",
+        "truncated"
+      ],
+      "require_closed_world": false,
+      "expected_truths": ["CONFLICT"],
+      "min_conflict_atoms": 2
+    }
+  ]
+}

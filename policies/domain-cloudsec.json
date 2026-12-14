@@ -1,0 +1,119 @@
+{
+  "pack_id": "domain-cloudsec",
+  "version": "0.2.0",
+  "description": "Domain policy pack for Nginx route exposure, Redis unauth/RCE, K8s CIS offline baselines, and live-validated secrets",
+  "rules": [
+    {
+      "claim_type": "redis.rce_exploitable",
+      "verdict": "CONFIRMED",
+      "description": "Redis RCE requires artifact/config evidence, live runtime auth & dangerous command verification, and reachability",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime"],
+        ["host_runtime"],
+        ["network_live", "control_plane"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "required_fact_predicates": [
+        {
+          "key": "redis.auth.enabled",
+          "op": "eq",
+          "value": false,
+          "required_plane": "host_runtime",
+          "fail_code": "ERR_REDIS_AUTH_NOT_RUNTIME_VERIFIED",
+          "fail_message": "redis.auth.enabled == false must be proven on host_runtime",
+          "on_fail_downgrade": { "claim_type": "core.static_config_intent", "verdict": "INTENT_ONLY" }
+        },
+        {
+          "key": "redis.dangerous_cmds.enabled",
+          "op": "eq",
+          "value": true,
+          "required_plane": "host_runtime",
+          "fail_code": "ERR_REDIS_RCE_PREREQ_UNMET",
+          "fail_message": "redis.dangerous_cmds.enabled == true must be proven on host_runtime"
+        }
+      ],
+      "downgrade": { "claim_type": "core.static_config_intent", "verdict": "INTENT_ONLY" }
+    },
+    {
+      "claim_type": "nginx.static_route_forwarding",
+      "verdict": "INTENT_ONLY",
+      "description": "Static Nginx forwarding relationship observed from read-only snapshot or image projection",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged"]
+      ],
+      "allowed_strengths": ["configured_intent_only", "proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "required_fact_predicates": [
+        {
+          "key": "nginx.route.present",
+          "op": "polarity",
+          "expected_polarity": "TRUE",
+          "fail_code": "ERR_NGINX_ROUTE_NOT_OBSERVED",
+          "fail_message": "nginx.static_route_forwarding requires nginx.route.present == TRUE"
+        }
+      ],
+      "downgrade": { "claim_type": "nginx.static_route_forwarding", "verdict": "PARTIAL_NOT_FOUND" }
+    },
+    {
+      "claim_type": "nginx.public_backend_exposure",
+      "verdict": "CONFIRMED",
+      "description": "Public exposure through gateway to Nginx backend requires gateway control plane, Nginx config/runtime, and reachability",
+      "required_planes_cnf": [
+        ["control_plane.gateway"],
+        ["host_persisted", "container_merged", "host_runtime"],
+        ["network_live", "control_plane"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "downgrade": { "claim_type": "nginx.static_route_forwarding", "verdict": "INTENT_ONLY" }
+    },
+    {
+      "claim_type": "k8s_cis.offline_pass",
+      "verdict": "REFUTED",
+      "description": "Offline K8s CIS benchmark pass requires closed-world host_persisted evidence with zero blocking gaps",
+      "required_planes_cnf": [
+        ["host_persisted"]
+      ],
+      "allowed_strengths": ["proven_absent", "proven_present"],
+      "require_closed_world": true,
+      "expected_truths": ["FALSE"],
+      "downgrade": { "claim_type": "k8s_cis.offline_pass", "verdict": "PARTIAL_NOT_FOUND" }
+    },
+    {
+      "claim_type": "secret.active_high_priv",
+      "verdict": "CONFIRMED",
+      "description": "Live-validated active high-privilege secret requires artifact evidence and control_plane.cloud_iam validation",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime"],
+        ["control_plane.cloud_iam"]
+      ],
+      "allowed_strengths": ["proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "required_fact_predicates": [
+        {
+          "key": "secret.class",
+          "op": "eq",
+          "value": "secret",
+          "fail_code": "ERR_LEAD_NOT_SECRET",
+          "fail_message": "secret.active_high_priv requires secret.class == \"secret\"",
+          "on_fail_downgrade": { "claim_type": "core.secret_exposure", "verdict": "LEAD_ONLY" }
+        },
+        {
+          "key": "secret.validation.active",
+          "op": "eq",
+          "value": true,
+          "required_plane": "control_plane.cloud_iam",
+          "fail_code": "ERR_SECRET_NOT_VALIDATED_LIVE",
+          "fail_message": "secret.validation.active == true must be proven on control_plane.cloud_iam",
+          "on_fail_downgrade": { "claim_type": "core.secret_exposure", "verdict": "CONFIRMED" }
+        }
+      ],
+      "downgrade": { "claim_type": "core.secret_exposure", "verdict": "CONFIRMED" }
+    }
+  ]
+}

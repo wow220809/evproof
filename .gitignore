@@ -1,0 +1,10 @@
+# Binaries built at repo root
+/evproof-demo
+/evproof-mcp
+*.exe
+*.test
+*.out
+
+# Local temp / OS files
+.DS_Store
+*.tmp

@@ -1,0 +1,1 @@
+KUBELET_EXTRA_ARGS="--anonymous-auth=true --read-only-port=10255"

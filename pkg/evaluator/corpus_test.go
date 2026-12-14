@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wow220809/evproof/pkg/evaluator/k8snode"
 	"github.com/wow220809/evproof/pkg/evaluator/nginx"
 	"github.com/wow220809/evproof/pkg/evaluator/redis"
 	"github.com/wow220809/evproof/pkg/evaluator/sshd"
@@ -72,8 +73,8 @@ func TestGoldenForensicCorpus(t *testing.T) {
 			})
 		}
 	}
-	if totalCases < 7 {
-		t.Fatalf("expected at least 7 golden corpus cases, discovered %d", totalCases)
+	if totalCases < 10 {
+		t.Fatalf("expected at least 10 golden corpus cases, discovered %d", totalCases)
 	}
 }
 
@@ -105,6 +106,8 @@ func runCorpusCase(t *testing.T, caseDir string, reg *verifier.PolicyRegistry) {
 
 	var atom ir.EvidenceAtom
 	switch meta.Component {
+	case "k8snode":
+		atom, err = k8snode.Evaluate(l, sfs, k8snode.Options{})
 	case "nginx":
 		atom, err = nginx.Evaluate(l, sfs, nginx.Options{})
 	case "redis":

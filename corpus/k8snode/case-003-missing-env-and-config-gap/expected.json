@@ -1,0 +1,20 @@
+{
+  "expected_facts": {
+    "k8s.kubelet.anonymous_auth": { "value": false, "polarity": "UNKNOWN" },
+    "k8s.kubelet.authorization_mode": { "value": "", "polarity": "UNKNOWN" },
+    "k8s.kubelet.read_only_port_enabled": { "value": false, "polarity": "UNKNOWN" },
+    "k8s.kubelet.client_ca_configured": { "value": false, "polarity": "UNKNOWN" },
+    "k8s.kubelet.static_pod_path": { "value": "", "polarity": "UNKNOWN" },
+    "k8s.apiserver.static_pod_present": { "value": false, "polarity": "UNKNOWN" },
+    "k8s.apiserver.anonymous_auth": { "value": false, "polarity": "UNKNOWN" },
+    "k8s.apiserver.client_ca_configured": { "value": false, "polarity": "UNKNOWN" },
+    "k8s.node.config.complete": { "value": false, "polarity": "FALSE" }
+  },
+  "expected_lifted_truth": {
+    "k8s.kubelet.anonymous_auth": "UNKNOWN",
+    "k8s.apiserver.static_pod_present": "UNKNOWN",
+    "k8s.apiserver.anonymous_auth": "UNKNOWN"
+  },
+  "expected_gap_codes": ["MISSING_ENV_FILE"],
+  "expected_unknown_reasons": ["missing_env_file"]
+}

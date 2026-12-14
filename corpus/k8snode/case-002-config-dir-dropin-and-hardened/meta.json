@@ -1,0 +1,7 @@
+{
+  "case_id": "k8snode-case-002-config-dir-dropin-and-hardened",
+  "component": "k8snode",
+  "plane": "host_persisted",
+  "pitfall": "KEP-3983 --config-dir loads ONLY *.conf files (ignoring stray 99-ignored.yaml) and merges at leaf granularity so 10-hardening.conf hardens anonymous/authorization/readOnlyPort without wiping authentication.x509.clientCAFile from base config.yaml",
+  "oracle_reference": "Kubernetes KEP-3983 Kubelet configuration drop-in directory (*.conf only, leaf-level merge)"
+}

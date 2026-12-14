@@ -1,0 +1,7 @@
+{
+  "case_id": "k8snode-case-001-systemd-dropin-cli-overrides-yaml",
+  "component": "k8snode",
+  "plane": "host_persisted",
+  "pitfall": "Hardened Kubelet config.yaml (anonymous.enabled=false, readOnlyPort=0) is silently overridden by systemd drop-in EnvironmentFile CLI flags (--anonymous-auth=true --read-only-port=10255); meanwhile zero-indent kubeadm kube-apiserver static pod omits --anonymous-auth so it defaults to true",
+  "oracle_reference": "systemd.unit(5)/systemd.service(5) + Kubelet 4-layer precedence (CLI > --config-dir > --config > defaults) + kube-apiserver default anonymous-auth=true"
+}

@@ -1,0 +1,25 @@
+{
+  "expected_facts": {
+    "k8s.kubelet.anonymous_auth": { "value": true, "polarity": "TRUE" },
+    "k8s.kubelet.authorization_mode": { "value": "Webhook", "polarity": "FALSE" },
+    "k8s.kubelet.read_only_port_enabled": { "value": true, "polarity": "TRUE" },
+    "k8s.kubelet.client_ca_configured": { "value": true, "polarity": "TRUE" },
+    "k8s.kubelet.static_pod_path": { "value": "/etc/kubernetes/manifests", "polarity": "TRUE" },
+    "k8s.apiserver.static_pod_present": { "value": true, "polarity": "TRUE" },
+    "k8s.apiserver.anonymous_auth": { "value": true, "polarity": "TRUE" },
+    "k8s.apiserver.client_ca_configured": { "value": true, "polarity": "TRUE" },
+    "k8s.node.config.complete": { "value": true, "polarity": "TRUE" }
+  },
+  "expected_lifted_truth": {
+    "k8s.kubelet.anonymous_auth": "TRUE",
+    "k8s.kubelet.read_only_port_enabled": "TRUE",
+    "k8s.apiserver.anonymous_auth": "TRUE"
+  },
+  "expected_override_contains": {
+    "k8s.kubelet.anonymous_auth": "/etc/systemd/system/kubelet.service.d/10-kubeadm.conf:cli(--anonymous-auth=true)",
+    "k8s.kubelet.read_only_port_enabled": "/etc/systemd/system/kubelet.service.d/10-kubeadm.conf:cli(--read-only-port=10255)",
+    "k8s.apiserver.static_pod_present": "/etc/kubernetes/manifests/kube-apiserver.yaml"
+  },
+  "expected_gap_codes": [],
+  "expected_unknown_reasons": []
+}

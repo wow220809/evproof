@@ -1,0 +1,7 @@
+{
+  "case_id": "k8snode-case-003-missing-env-and-config-gap",
+  "component": "k8snode",
+  "plane": "host_persisted",
+  "pitfall": "Required systemd EnvironmentFile=/etc/kubernetes/kubeadm-flags.env is missing from disk snapshot; evaluator fails closed by emitting blocking MISSING_ENV_FILE gap and propagating UNKNOWN across BOTH Kubelet and kube-apiserver facts instead of trusting partially visible config.yaml",
+  "oracle_reference": "systemd.exec(5) required EnvironmentFile + EvProof fail-closed taint propagation"
+}

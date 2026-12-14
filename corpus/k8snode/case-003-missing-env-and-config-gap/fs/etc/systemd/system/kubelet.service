@@ -1,0 +1,6 @@
+[Unit]
+Description=kubelet: The Kubernetes Node Agent
+
+[Service]
+EnvironmentFile=/etc/kubernetes/kubeadm-flags.env
+ExecStart=/usr/bin/kubelet --config=/var/lib/kubelet/config.yaml $KUBELET_KUBEADM_ARGS

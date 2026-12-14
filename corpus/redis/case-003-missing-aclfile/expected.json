@@ -1,0 +1,13 @@
+{
+  "expected_facts": {
+    "redis.auth.enabled": { "value": false, "polarity": "UNKNOWN" },
+    "redis.remote_bind_exposed": { "value": false, "polarity": "UNKNOWN" },
+    "redis.config.complete": { "value": false, "polarity": "FALSE" }
+  },
+  "expected_lifted_truth": {
+    "redis.auth.enabled": "UNKNOWN",
+    "redis.remote_bind_exposed": "UNKNOWN"
+  },
+  "expected_gap_codes": ["MISSING_ACLFILE"],
+  "expected_unknown_reasons": ["configured_aclfile_unreadable"]
+}

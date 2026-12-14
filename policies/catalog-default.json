@@ -52,6 +52,14 @@
       "description": "Run deterministic OpenSSH sshd_config first-match-wins evaluator over a read-only SnapshotFS"
     },
     {
+      "tool_name": "redis_eval_config",
+      "data_source": "readonly-disk-evaluator",
+      "provides_planes": ["host_persisted", "container_merged"],
+      "cost_tier": "high",
+      "requires_approval": true,
+      "description": "Run deterministic Redis redis.conf & aclfile evaluator (LWW, bind/protected-mode, RCE commands) over a read-only SnapshotFS"
+    },
+    {
       "tool_name": "disk_read_range",
       "data_source": "readonly-disk",
       "provides_planes": ["host_persisted", "container_merged"],

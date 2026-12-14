@@ -1,0 +1,7 @@
+{
+  "case_id": "redis-case-002-aclfile-and-renamed-cmds",
+  "component": "redis",
+  "plane": "host_persisted",
+  "pitfall": "External aclfile with SHA-256 #<hash> password enables auth (mid-line '#' is NOT a comment in Redis!) and rename-command \"\" disables all 4 RCE commands",
+  "oracle_reference": "Redis acl.c + sds.c sdssplitargs preserves unquoted '#<sha256>' tokens"
+}

@@ -1,0 +1,16 @@
+{
+  "expected_facts": {
+    "redis.auth.enabled": { "value": false, "polarity": "FALSE" },
+    "redis.dangerous_cmds.enabled": { "value": true, "polarity": "TRUE" },
+    "redis.bind.loopback_only": { "value": false, "polarity": "FALSE" },
+    "redis.protected_mode": { "value": true, "polarity": "TRUE" },
+    "redis.remote_bind_exposed": { "value": true, "polarity": "TRUE" },
+    "redis.config.complete": { "value": true, "polarity": "TRUE" }
+  },
+  "expected_override_contains": {
+    "redis.auth.enabled": "/etc/redis/conf.d/override.conf:5",
+    "redis.bind.loopback_only": "/etc/redis/conf.d/override.conf:3"
+  },
+  "expected_gap_codes": [],
+  "expected_unknown_reasons": []
+}

@@ -1,0 +1,7 @@
+{
+  "case_id": "redis-case-003-missing-aclfile",
+  "component": "redis",
+  "plane": "container_merged",
+  "pitfall": "Missing external aclfile (e.g., ConfigMap/Secret mount absent from image snapshot) must emit MISSING_ACLFILE gap and degrade both redis.auth.enabled and dependent redis.remote_bind_exposed to UNKNOWN",
+  "oracle_reference": "Redis acl.c fails startup if aclfile unreadable; offline snapshot cannot guess auth state"
+}

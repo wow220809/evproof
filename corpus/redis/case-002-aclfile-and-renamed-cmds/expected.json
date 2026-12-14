@@ -1,0 +1,14 @@
+{
+  "expected_facts": {
+    "redis.auth.enabled": { "value": true, "polarity": "TRUE" },
+    "redis.dangerous_cmds.enabled": { "value": false, "polarity": "FALSE" },
+    "redis.bind.loopback_only": { "value": true, "polarity": "TRUE" },
+    "redis.remote_bind_exposed": { "value": false, "polarity": "FALSE" },
+    "redis.config.complete": { "value": true, "polarity": "TRUE" }
+  },
+  "expected_override_contains": {
+    "redis.auth.enabled": "/etc/redis/users.acl:1"
+  },
+  "expected_gap_codes": [],
+  "expected_unknown_reasons": []
+}

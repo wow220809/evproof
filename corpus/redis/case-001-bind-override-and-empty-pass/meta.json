@@ -1,0 +1,7 @@
+{
+  "case_id": "redis-case-001-bind-override-and-empty-pass",
+  "component": "redis",
+  "plane": "host_persisted",
+  "pitfall": "Last-Write-Wins include replaces earlier bind 127.0.0.1 and requirepass with bind 0.0.0.0 + requirepass \"\"; explicit non-loopback bind disables protected-mode even when protected-mode yes is set",
+  "oracle_reference": "Redis config.c LWW + networking.c protected-mode only activates when no explicit bind is set"
+}

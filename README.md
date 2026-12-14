@@ -15,10 +15,8 @@ English | [简体中文](./README.zh-CN.md)
 - **`pkg/snapshotfs`**: Unified read-only, root-confined, symlink-refusing virtual filesystem (`SnapshotFS` / `DirFS`) with read quotas and `ObserveRawExcerpt` for open-ended AI exploration without breaking proof boundaries.
 - **`pkg/evaluator/` & `corpus/`**: Built-in deterministic semantic evaluators operating purely on `SnapshotFS` (`nginx` AST with `add_header` block reset & HTTP/2 override; `sshd` First-Match-Wins & `Match` symbolic unknowns; `redis` LWW `bind`/`protected-mode`, `aclfile`/`user default` auth state machine, and RCE command triage; `k8snode` systemd unit/drop-in resolver, Kubelet 4-layer precedence with KEP-3983 `--config-dir` leaf-merge, and dynamic `kube-apiserver` Static Pod discovery) backed by a directory-driven Golden Forensic Corpus.
 - **`scripts/check_hygiene.sh`**: Fail-closed hygiene check ensuring synthetic Golden Corpus fixtures contain zero internal markers, RFC1918 IPs, or live secret prefixes.
-- **`pkg/adapter/nginxdiscovery`**: Fail-closed producer adapter ingesting `readonly-nginx-discovery` `findings.json` into canonical `EvidenceAtom`s with scoped `SymbolicUnknown`s and `CoverageGap`s.
-- **`pkg/adapter/secretscan`**: Fail-closed producer adapter ingesting Syft/Betterleaks `.json`/`.json.gz` secret findings with `secret`/`lead`/`public_material` triage, Overlay2 whiteout-shadowed residual layer facts, strict raw-snippet non-leakage, and closed-world empty-scope guards.
 - **`pkg/mcp` & `cmd/evproof-mcp`**: Minimal stdio MCP (JSON-RPC 2.0) server exposing read-only `list_evidence`, `get_evidence`, `list_policies`, `list_capabilities`, and catalog-enriched `submit_claim`.
-- **`policies/`**: Embedded `core.json` (including `core.ai_assisted_finding`), `domain-cloudsec.json`, and `catalog-default.json` (five-plane HIDS/CSPM/KSPM/ASPM/read-only disk capability catalog).
+- **`policies/`**: Embedded `core.json` (including `core.ai_assisted_finding`), `domain-cloudsec.json`, and `catalog-default.json` (capability catalog mapping cross-plane runtime/control-plane datasources such as HIDS, CSPM, and KSPM alongside read-only disk evaluators).
 
 ## Quickstart
 
@@ -29,10 +27,10 @@ go test -race -v ./...
 # Run end-to-end reject -> remediate -> accept demo
 go run ./cmd/evproof-demo
 
-# Start minimal stdio MCP server with nginx-discovery and/or secret-scan findings
+# Start minimal stdio MCP server (optionally loading an existing ledger JSONL and extra policy packs)
 go run ./cmd/evproof-mcp \
-  --nginx-findings /path/to/findings.json \
-  --secret-findings /path/to/secrets.json.gz
+  --ledger /path/to/ledger.jsonl \
+  --policy /path/to/custom-pack.json
 ```
 
 ## Extending with New Detection Types

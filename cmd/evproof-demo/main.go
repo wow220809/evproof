@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 
-	"github.com/wow220809/evproof/pkg/adapter/nginxdiscovery"
+	"github.com/wow220809/evproof/pkg/evaluator/nginx"
+	"github.com/wow220809/evproof/pkg/ir"
 	"github.com/wow220809/evproof/pkg/ledger"
+	"github.com/wow220809/evproof/pkg/snapshotfs"
 	"github.com/wow220809/evproof/pkg/verifier"
 	"github.com/wow220809/evproof/policies"
 )
@@ -19,80 +22,82 @@ func main() {
 	if err := reg.LoadPackJSON(policies.DomainCloudSecPackJSON); err != nil {
 		panic(err)
 	}
+	catalog, err := verifier.NewDefaultCatalog()
+	if err != nil {
+		panic(err)
+	}
 
+	// Build a minimal read-only SnapshotFS tree demonstrating Nginx add_header inheritance reset.
+	tmpRoot, err := os.MkdirTemp("", "evproof-demo-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tmpRoot)
+
+	cfgPath := filepath.Join(tmpRoot, "etc", "nginx", "nginx.conf")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		panic(err)
+	}
+	sampleNginx := `http {
+    server {
+        listen 443 ssl;
+        server_name app.example.test;
+        add_header Strict-Transport-Security "max-age=31536000";
+
+        location /api/ {
+            # Defining a local add_header resets all inherited server-level add_header directives!
+            add_header X-Trace-Id "demo";
+            proxy_pass http://198.51.100.10:8080;
+        }
+    }
+}
+`
+	if err := os.WriteFile(cfgPath, []byte(sampleNginx), 0o644); err != nil {
+		panic(err)
+	}
+
+	sfs, err := snapshotfs.NewDirFS(tmpRoot, "demo-host-snapshot", ir.PlaneHostPersisted, snapshotfs.Limits{})
+	if err != nil {
+		panic(err)
+	}
 	l := ledger.New([]byte("demo-session-key"))
 
-	sampleFindings := []byte(`{
-  "sourceId": "/mnt/borrowed-readonly-rootfs",
-  "sourceSemantics": "borrowed_directory_snapshot",
-  "analysisStatus": "PARTIAL",
-  "outcome": "ROUTES_OBSERVED",
-  "runtimeVerified": false,
-  "inferredPrefixes": [{"config": "/etc/nginx/nginx.conf", "prefix": "/etc/nginx"}],
-  "incompleteTools": [],
-  "searchCoverage": [{"scope": {"path": "/etc"}, "matches": [{"path": "/etc/nginx/nginx.conf"}], "incomplete": false}],
-  "routeObservations": [
-    {
-      "listen": [["80"]],
-      "serverNames": [["api.internal"]],
-      "location": ["/admin/"],
-      "proxyPass": "http://backend_pool/v1/",
-      "upstreamMembers": ["10.0.0.12:8080"],
-      "forwardHost": [["$host"]],
-      "pathTransform": {"kind": "replace_prefix", "from": "/admin/", "to": "/v1/"},
-      "rewrites": [],
-      "accessControls": [{"directive": "auth_basic", "args": ["Restricted"], "evidence": {"path": "/etc/nginx/conf.d/app.conf", "line": 10, "sha256": "aaaa1111"}, "scopeDepth": 2}],
-      "evidence": {"path": "/etc/nginx/conf.d/app.conf", "line": 12, "sha256": "bbbb2222"},
-      "unresolved": ["access_controls_recorded_not_evaluated"],
-      "evidenceLevel": "snapshot_config",
-      "runtimeVerified": false
-    }
-  ]
-}`)
-
-	atoms, err := nginxdiscovery.IngestJSON(l, sampleFindings)
+	ev, err := nginx.Evaluate(l, sfs, nginx.Options{})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ingest failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "evaluate nginx failed: %v\n", err)
 		os.Exit(1)
 	}
-	ev := atoms[0]
-	var gaps []string
-	for _, g := range ev.CoverageGaps {
-		gaps = append(gaps, g.ID)
-	}
-	for _, u := range ev.SymbolicUnknowns {
-		gaps = append(gaps, u.ID)
-	}
 
-	fmt.Println("=== Scenario 1: AI tries to claim public backend exposure from offline readonly-nginx-discovery ===")
+	fmt.Println("=== Scenario 1: AI tries to claim core.effective_runtime_cfg=CONFIRMED from offline SnapshotFS ===")
 	r1 := verifier.Verify(l, verifier.ClaimBundle{
 		ClaimID:          "demo-1",
-		ClaimType:        "nginx.public_backend_exposure",
+		ClaimType:        verifier.ClaimEffectiveRuntimeCfg,
 		Verdict:          verifier.VerdictConfirmed,
 		CitedEvidenceIDs: []string{ev.ID},
 		Derivation: verifier.Expr{
 			Kind:        verifier.ExprFactRef,
 			EvidenceIDs: []string{ev.ID},
-			FactKey:     "nginx.route.present",
+			FactKey:     "nginx.security_header.hsts_effective",
 		},
-		Summary: "Admin endpoint is publicly exposed (unverified overreach)",
+		Summary: "HSTS is missing in runtime Nginx config (overreach: only offline disk config was inspected)",
 	}, reg)
+	r1 = verifier.EnrichRemediation(r1, catalog)
 	printJSON(r1)
 
-	fmt.Println("\n=== Scenario 2: AI follows Remediation -> downgrades to nginx.static_route_forwarding (INTENT_ONLY) & discloses gaps ===")
+	fmt.Println("\n=== Scenario 2: AI follows Remediation -> downgrades to core.static_config_intent (INTENT_ONLY) ===")
 	r2 := verifier.Verify(l, verifier.ClaimBundle{
 		ClaimID:          "demo-2",
-		ClaimType:        "nginx.static_route_forwarding",
+		ClaimType:        verifier.ClaimStaticConfigIntent,
 		Verdict:          verifier.VerdictIntentOnly,
 		CitedEvidenceIDs: []string{ev.ID},
-		AcknowledgedGaps: gaps,
 		Derivation: verifier.Expr{
 			Kind:        verifier.ExprFactRef,
 			EvidenceIDs: []string{ev.ID},
-			FactKey:     "nginx.route.present",
+			FactKey:     "nginx.security_header.hsts_effective",
 		},
-		Summary: "Static Nginx forwarding to backend_pool observed; gateway reachability and auth_basic runtime enforcement remain unverified",
+		Summary: "Static Nginx AST shows location /api/ resets server-level HSTS header; runtime confirmation requires HIDS",
 	}, reg)
+	r2 = verifier.EnrichRemediation(r2, catalog)
 	printJSON(r2)
 }
 

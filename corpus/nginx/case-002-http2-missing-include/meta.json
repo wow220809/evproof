@@ -1,0 +1,7 @@
+{
+  "case_id": "nginx-case-002-http2-missing-include",
+  "component": "nginx",
+  "plane": "container_merged",
+  "pitfall": "Nginx 1.25.1+ http2 on; directive combined with missing include glob must report http2 enabled AND emit blocking MISSING_INCLUDE gap",
+  "oracle_reference": "nginx -T fails or warns on missing include; http2 directive inherited from http to server"
+}

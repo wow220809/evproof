@@ -74,12 +74,13 @@ func PlaneMatches(observed, required Plane) bool {
 type Strength string
 
 const (
-	StrengthProvenPresent    Strength = "proven_present"
-	StrengthProvenAbsent     Strength = "proven_absent"
-	StrengthConfiguredIntent Strength = "configured_intent_only"
-	StrengthInconclusive     Strength = "inconclusive"
-	StrengthNotCollected     Strength = "not_collected"
-	StrengthTruncated        Strength = "truncated"
+	StrengthProvenPresent      Strength = "proven_present"
+	StrengthProvenAbsent       Strength = "proven_absent"
+	StrengthConfiguredIntent   Strength = "configured_intent_only"
+	StrengthObservedRawExcerpt Strength = "observed_raw_excerpt"
+	StrengthInconclusive       Strength = "inconclusive"
+	StrengthNotCollected       Strength = "not_collected"
+	StrengthTruncated          Strength = "truncated"
 )
 
 // ValidateStrength checks that s is one of the canonical Strength values.
@@ -88,6 +89,7 @@ func ValidateStrength(s Strength) error {
 	case StrengthProvenPresent,
 		StrengthProvenAbsent,
 		StrengthConfiguredIntent,
+		StrengthObservedRawExcerpt,
 		StrengthInconclusive,
 		StrengthNotCollected,
 		StrengthTruncated:

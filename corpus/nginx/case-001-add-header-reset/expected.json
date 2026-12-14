@@ -1,0 +1,10 @@
+{
+  "expected_facts": {
+    "nginx.security_header.hsts_effective": { "value": false, "polarity": "FALSE" },
+    "nginx.http2.enabled": { "value": false, "polarity": "FALSE" },
+    "nginx.config.complete": { "value": true, "polarity": "TRUE" },
+    "nginx.evaluated_scopes": { "value": 3, "polarity": "TRUE" }
+  },
+  "expected_gap_codes": [],
+  "expected_unknown_reasons": []
+}

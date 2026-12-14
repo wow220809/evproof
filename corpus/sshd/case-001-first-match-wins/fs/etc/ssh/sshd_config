@@ -1,0 +1,8 @@
+# Classic OpenSSH First-Match-Wins pitfall:
+# Naive last-line regex scanners see "PermitRootLogin no" at the bottom and falsely report SAFE.
+PermitRootLogin yes
+PasswordAuthentication=no
+
+# Later contradictory lines are ignored by sshd!
+PermitRootLogin no
+PasswordAuthentication yes

@@ -1,0 +1,13 @@
+{
+  "expected_facts": {
+    "sshd.permit_root_login": { "value": "yes", "polarity": "TRUE" },
+    "sshd.password_authentication": { "value": false, "polarity": "FALSE" },
+    "sshd.config.complete": { "value": true, "polarity": "TRUE" }
+  },
+  "expected_override_contains": {
+    "sshd.permit_root_login": "/etc/ssh/sshd_config:3",
+    "sshd.password_authentication": "/etc/ssh/sshd_config:4"
+  },
+  "expected_gap_codes": [],
+  "expected_unknown_reasons": []
+}

@@ -13,6 +13,7 @@ const (
 	ClaimSecretExposure       ClaimType = "core.secret_exposure"
 	ClaimRiskAbsentSafe       ClaimType = "core.risk_absent_safe"
 	ClaimPublicExploitability ClaimType = "core.public_exploitability"
+	ClaimAIAssistedFinding    ClaimType = "core.ai_assisted_finding"
 )
 
 // Verdict represents the standardized outcome claimed in a ClaimBundle.
@@ -93,12 +94,22 @@ type DowngradeHint struct {
 	Verdict   Verdict   `json:"verdict"`
 }
 
+type ProducerSuggestion struct {
+	ToolName         string   `json:"tool_name"`
+	DataSource       string   `json:"data_source"`
+	MatchedPlane     ir.Plane `json:"matched_plane"`
+	CostTier         CostTier `json:"cost_tier"`
+	RequiresApproval bool     `json:"requires_approval"`
+}
+
 type Remediation struct {
-	Action           RemediationAction `json:"action"`
-	MissingPlanes    []ir.Plane        `json:"missing_planes,omitempty"`
-	SuggestedClaim   ClaimType         `json:"suggested_claim_type,omitempty"`
-	SuggestedVerdict Verdict           `json:"suggested_verdict,omitempty"`
-	MissingGapIDs    []string          `json:"missing_gap_ids,omitempty"`
+	Action             RemediationAction    `json:"action"`
+	MissingPlanes      []ir.Plane           `json:"missing_planes,omitempty"`
+	SuggestedProducers []ProducerSuggestion `json:"suggested_producers,omitempty"`
+	UnavailablePlanes  []ir.Plane           `json:"unavailable_planes,omitempty"`
+	SuggestedClaim     ClaimType            `json:"suggested_claim_type,omitempty"`
+	SuggestedVerdict   Verdict              `json:"suggested_verdict,omitempty"`
+	MissingGapIDs      []string             `json:"missing_gap_ids,omitempty"`
 }
 
 type Violation struct {

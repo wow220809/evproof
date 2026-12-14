@@ -1,0 +1,7 @@
+{
+  "case_id": "sshd-case-002-match-block-unknown",
+  "component": "sshd",
+  "plane": "host_persisted",
+  "pitfall": "Global PermitRootLogin no is conditionally overridden inside Match Address; must degrade sshd.permit_root_login to UNKNOWN via scoped SymbolicUnknown while keeping unaffected sshd.password_authentication intact",
+  "oracle_reference": "sshd -T -C addr=198.51.100.5 returns permitrootlogin yes while default returns no"
+}

@@ -6,14 +6,16 @@
 
 ## Architecture
 
-- **`pkg/ir`**: Canonical `EvidenceAtom`, dotted sub-plane validation & prefix matching (`control_plane.gateway`, `host_runtime.proc`), deterministic SHA-256 content addressing, and optional session HMAC-SHA256.
+- **`pkg/ir`**: Canonical `EvidenceAtom`, dotted sub-plane validation & prefix matching (`control_plane.gateway`, `host_runtime.proc`), two-tier strength (`proven_present` / `configured_intent_only` vs `observed_raw_excerpt`), deterministic SHA-256 content addressing, and optional session HMAC-SHA256.
 - **`pkg/ledger`**: Thread-safe, append-only ledger with strict `Reader` / `Writer` trust separation, deep-copy isolation, and bounded integrity-checked JSONL persistence.
 - **`pkg/logic`**: 4-valued epistemic algebra (`Not`, `And`, `Or`, `Join`, `Lift`, `IsFactRefClosed`) preserving De Morgan's Laws and global `CONFLICT` dominance.
-- **`pkg/verifier`**: 6 deterministic gates (`G1`–`G6`) backed by an extensible `PolicyRegistry` (Policy-as-Code JSON packs + declarative `RequiredFactPredicates`).
+- **`pkg/verifier`**: 6 deterministic gates (`G1`–`G6`) backed by an extensible `PolicyRegistry` (Policy-as-Code JSON packs + declarative `RequiredFactPredicates`) and `CapabilityCatalog` (cost-ordered gap-to-producer routing with airgap downgrade).
+- **`pkg/snapshotfs`**: Unified read-only, root-confined, symlink-refusing virtual filesystem (`SnapshotFS` / `DirFS`) with read quotas and `ObserveRawExcerpt` for open-ended AI exploration without breaking proof boundaries.
+- **`pkg/evaluator/` & `corpus/`**: Built-in deterministic semantic evaluators operating purely on `SnapshotFS` (`nginx` AST with `add_header` block reset & HTTP/2 override; `sshd` First-Match-Wins & `Match` symbolic unknowns) backed by a directory-driven Golden Forensic Corpus.
 - **`pkg/adapter/nginxdiscovery`**: Fail-closed producer adapter ingesting `readonly-nginx-discovery` `findings.json` into canonical `EvidenceAtom`s with scoped `SymbolicUnknown`s and `CoverageGap`s.
 - **`pkg/adapter/secretscan`**: Fail-closed producer adapter ingesting Syft/Betterleaks `.json`/`.json.gz` secret findings with `secret`/`lead`/`public_material` triage, Overlay2 whiteout-shadowed residual layer facts, strict raw-snippet non-leakage, and closed-world empty-scope guards.
-- **`pkg/mcp` & `cmd/evproof-mcp`**: Minimal stdio MCP (JSON-RPC 2.0) server exposing read-only `list_evidence`, `get_evidence`, `list_policies`, and `submit_claim`.
-- **`policies/`**: Embedded `core.json` universal archetypes and `domain-cloudsec.json` (Nginx route exposure, Redis RCE, K8s CIS offline pass, live-validated secrets, Overlay2 shadowed secret residuals, and closed-world clean secret scans).
+- **`pkg/mcp` & `cmd/evproof-mcp`**: Minimal stdio MCP (JSON-RPC 2.0) server exposing read-only `list_evidence`, `get_evidence`, `list_policies`, `list_capabilities`, and catalog-enriched `submit_claim`.
+- **`policies/`**: Embedded `core.json` (including `core.ai_assisted_finding`), `domain-cloudsec.json`, and `catalog-default.json` (five-plane HIDS/CSPM/KSPM/ASPM/read-only disk capability catalog).
 
 ## Quickstart
 

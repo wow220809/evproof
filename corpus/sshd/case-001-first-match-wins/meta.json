@@ -1,0 +1,7 @@
+{
+  "case_id": "sshd-case-001-first-match-wins",
+  "component": "sshd",
+  "plane": "host_persisted",
+  "pitfall": "OpenSSH sshd_config uses first-match-wins; an earlier PermitRootLogin yes overrides a later PermitRootLogin no",
+  "oracle_reference": "sshd -T -f fs/etc/ssh/sshd_config outputs permitrootlogin yes and passwordauthentication no"
+}

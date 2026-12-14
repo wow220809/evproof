@@ -1,0 +1,7 @@
+{
+  "case_id": "nginx-case-001-add-header-reset",
+  "component": "nginx",
+  "plane": "host_persisted",
+  "pitfall": "Child location defining add_header silently resets and clears inherited Strict-Transport-Security from http block",
+  "oracle_reference": "Nginx ngx_http_headers_filter_module merge_loc_conf: if (conf->headers == NULL) conf->headers = prev->headers"
+}

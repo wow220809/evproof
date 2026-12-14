@@ -21,9 +21,10 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func main() {
 	var (
-		ledgerPath    string
-		hmacKeyEnv    string
-		loadDomain    bool
+		ledgerPath     string
+		hmacKeyEnv     string
+		catalogFlag    string
+		loadDomain     bool
 		nginxFindings  multiFlag
 		secretFindings multiFlag
 		policyFiles    multiFlag
@@ -31,6 +32,7 @@ func main() {
 
 	flag.StringVar(&ledgerPath, "ledger", "", "optional path to existing evidence ledger JSONL file")
 	flag.StringVar(&hmacKeyEnv, "hmac-env", "", "optional env var name holding session HMAC key (fails closed if unset/empty)")
+	flag.StringVar(&catalogFlag, "catalog", "default", "capability catalog: 'default' (embedded), 'none', or path to JSON file")
 	flag.BoolVar(&loadDomain, "domain-cloudsec", true, "load embedded domain-cloudsec policy pack")
 	flag.Var(&nginxFindings, "nginx-findings", "path to readonly-nginx-discovery findings.json (repeatable)")
 	flag.Var(&secretFindings, "secret-findings", "path to secret-scan findings .json or .json.gz (repeatable)")
@@ -90,7 +92,24 @@ func main() {
 		}
 	}
 
-	srv := mcp.NewServer(l, reg)
+	var catalog *verifier.CapabilityCatalog
+	switch catalogFlag {
+	case "", "none":
+	case "default":
+		catalog, err = verifier.NewDefaultCatalog()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load default catalog: %v\n", err)
+			os.Exit(1)
+		}
+	default:
+		catalog = verifier.NewCatalog()
+		if err := catalog.LoadPackFile(catalogFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "load catalog %s: %v\n", catalogFlag, err)
+			os.Exit(1)
+		}
+	}
+
+	srv := mcp.NewServerWithCatalog(l, reg, catalog)
 	if err := srv.Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "mcp serve error: %v\n", err)
 		os.Exit(1)

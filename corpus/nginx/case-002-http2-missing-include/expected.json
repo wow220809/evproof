@@ -1,0 +1,8 @@
+{
+  "expected_facts": {
+    "nginx.http2.enabled": { "value": true, "polarity": "TRUE" },
+    "nginx.config.complete": { "value": false, "polarity": "FALSE" }
+  },
+  "expected_gap_codes": ["MISSING_INCLUDE"],
+  "expected_unknown_reasons": []
+}

@@ -1,0 +1,15 @@
+{
+  "expected_facts": {
+    "sshd.permit_root_login": { "value": "no", "polarity": "FALSE" },
+    "sshd.password_authentication": { "value": false, "polarity": "FALSE" },
+    "sshd.config.complete": { "value": true, "polarity": "TRUE" }
+  },
+  "expected_lifted_truth": {
+    "sshd.permit_root_login": "UNKNOWN",
+    "sshd.password_authentication": "FALSE"
+  },
+  "expected_gap_codes": [],
+  "expected_unknown_reasons": [
+    "Match conditional block requires runtime user/address connection context to evaluate effective override"
+  ]
+}

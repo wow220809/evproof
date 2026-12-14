@@ -11,3 +11,8 @@ var CorePackJSON []byte
 //
 //go:embed domain-cloudsec.json
 var DomainCloudSecPackJSON []byte
+
+// DefaultCatalogJSON contains the default 5-plane datasource capability catalog.
+//
+//go:embed catalog-default.json
+var DefaultCatalogJSON []byte

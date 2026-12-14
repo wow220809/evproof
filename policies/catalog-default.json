@@ -1,0 +1,63 @@
+{
+  "catalog_id": "default-five-plane",
+  "version": "0.3.0",
+  "description": "Default capability catalog mapping the five orthogonal security datasources and evaluators to evidence planes, cost tiers, and approval gates",
+  "capabilities": [
+    {
+      "tool_name": "hids_query_runtime",
+      "data_source": "hids",
+      "provides_planes": ["host_runtime", "host_runtime.proc", "host_runtime.socket"],
+      "cost_tier": "low",
+      "requires_approval": false,
+      "description": "Query live host runtime processes, command lines, listening ports, and open files from HIDS snapshots"
+    },
+    {
+      "tool_name": "cspm_query_cloud",
+      "data_source": "cspm",
+      "provides_planes": ["control_plane.cloud", "control_plane.cloud_iam"],
+      "cost_tier": "low",
+      "requires_approval": false,
+      "description": "Query cloud asset metadata, security groups, IAM grants, and read-only credential validation from CSPM"
+    },
+    {
+      "tool_name": "kspm_query_cluster",
+      "data_source": "kspm",
+      "provides_planes": ["control_plane.k8s"],
+      "cost_tier": "low",
+      "requires_approval": false,
+      "description": "Query Kubernetes workloads, ConfigMap metadata, Services, Ingresses, and RBAC from KSPM"
+    },
+    {
+      "tool_name": "aspm_query_exposure",
+      "data_source": "aspm",
+      "provides_planes": ["control_plane.gateway", "control_plane.exposure", "network_live"],
+      "cost_tier": "low",
+      "requires_approval": false,
+      "description": "Query public exposure paths, API gateway routes, WAF/Ingress chains, and verified external reachability"
+    },
+    {
+      "tool_name": "nginx_eval_config",
+      "data_source": "readonly-disk-evaluator",
+      "provides_planes": ["host_persisted", "container_merged"],
+      "cost_tier": "high",
+      "requires_approval": true,
+      "description": "Run deterministic Nginx AST evaluator over a read-only disk or container SnapshotFS"
+    },
+    {
+      "tool_name": "sshd_eval_config",
+      "data_source": "readonly-disk-evaluator",
+      "provides_planes": ["host_persisted", "container_merged"],
+      "cost_tier": "high",
+      "requires_approval": true,
+      "description": "Run deterministic OpenSSH sshd_config first-match-wins evaluator over a read-only SnapshotFS"
+    },
+    {
+      "tool_name": "disk_read_range",
+      "data_source": "readonly-disk",
+      "provides_planes": ["host_persisted", "container_merged"],
+      "cost_tier": "high",
+      "requires_approval": true,
+      "description": "Generic bounded read-only file excerpt inspection over mounted disk/image SnapshotFS for long-tail exploration"
+    }
+  ]
+}

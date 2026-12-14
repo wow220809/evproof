@@ -17,21 +17,30 @@ const (
 	MaxRequestLineBytes = 4 << 20 // 4 MiB hard cap per JSON-RPC line
 	ProtocolVersion     = "2024-11-05"
 	ServerName          = "evproof-mcp"
-	ServerVersion       = "0.2.0"
+	ServerVersion       = "0.3.0"
 )
 
 // Server is a minimal, zero-dependency stdio MCP (JSON-RPC 2.0) server.
-// By design it holds ONLY a read-only ledger.Reader and PolicyRegistry —
+// By design it holds ONLY a read-only ledger.Reader, PolicyRegistry, and optional CapabilityCatalog —
 // untrusted agents can NEVER write EvidenceAtoms through MCP.
 type Server struct {
 	reader   ledger.Reader
 	registry *verifier.PolicyRegistry
+	catalog  *verifier.CapabilityCatalog
 }
 
 func NewServer(reader ledger.Reader, registry *verifier.PolicyRegistry) *Server {
 	return &Server{
 		reader:   reader,
 		registry: registry,
+	}
+}
+
+func NewServerWithCatalog(reader ledger.Reader, registry *verifier.PolicyRegistry, catalog *verifier.CapabilityCatalog) *Server {
+	return &Server{
+		reader:   reader,
+		registry: registry,
+		catalog:  catalog,
 	}
 }
 
@@ -244,6 +253,14 @@ func (s *Server) toolSpecs() []toolSpec {
 			},
 		},
 		{
+			Name:        "list_capabilities",
+			Description: "List available read-only evidence producer capabilities (planes, cost tier, approval requirement) for gap-driven follow-up queries.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
 			Name:        "submit_claim",
 			Description: "Submit a structured ClaimBundle to the deterministic Proof Verifier (G1-G6) and receive a VerificationReport with remediation hints.",
 			InputSchema: map[string]any{
@@ -328,6 +345,9 @@ func (s *Server) callTool(params toolCallParams) (toolCallResult, *rpcError) {
 		}
 		return jsonTextResult(s.registry.ListRules(), false)
 
+	case "list_capabilities":
+		return jsonTextResult(s.catalog.List(), false)
+
 	case "submit_claim":
 		if s.reader == nil || s.registry == nil {
 			return toolCallResult{}, &rpcError{Code: -32603, Message: "internal error: server ledger reader or policy registry is nil"}
@@ -343,6 +363,9 @@ func (s *Server) callTool(params toolCallParams) (toolCallResult, *rpcError) {
 			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid ClaimBundle arguments: unexpected trailing content"}
 		}
 		report := verifier.Verify(s.reader, bundle, s.registry)
+		if s.catalog != nil {
+			report = verifier.EnrichRemediation(report, s.catalog)
+		}
 		return jsonTextResult(report, false)
 
 	default:

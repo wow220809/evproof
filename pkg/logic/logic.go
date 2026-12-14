@@ -89,7 +89,7 @@ func Lift(atom ir.EvidenceAtom, factKey string) (ir.TruthValue, bool) {
 		return ir.TruthUnknown, false
 	}
 	switch atom.Strength {
-	case ir.StrengthProvenPresent, ir.StrengthConfiguredIntent:
+	case ir.StrengthProvenPresent, ir.StrengthConfiguredIntent, ir.StrengthObservedRawExcerpt:
 	case ir.StrengthProvenAbsent:
 		if atom.HasBlockingGap(factKey) {
 			return ir.TruthUnknown, true

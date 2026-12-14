@@ -1,6 +1,6 @@
 {
   "pack_id": "core",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Built-in universal epistemic archetypes and wildcard fallback rules for evproof Proof Verifier",
   "rules": [
     {
@@ -145,6 +145,18 @@
       "downgrade": { "claim_type": "core.public_exploitability", "verdict": "PARTIAL_NOT_FOUND" }
     },
     {
+      "claim_type": "core.ai_assisted_finding",
+      "verdict": "CONFIRMED",
+      "description": "Exploratory AI finding grounded in anchored raw excerpts or evaluators (explicitly distinguished from deterministic proofs)",
+      "required_planes_cnf": [
+        ["host_persisted", "container_merged", "host_runtime", "control_plane", "network_live"]
+      ],
+      "allowed_strengths": ["observed_raw_excerpt", "configured_intent_only", "proven_present"],
+      "require_closed_world": false,
+      "expected_truths": ["TRUE"],
+      "downgrade": { "claim_type": "core.ai_assisted_finding", "verdict": "INCONCLUSIVE" }
+    },
+    {
       "claim_type": "*",
       "verdict": "PARTIAL_NOT_FOUND",
       "description": "Wildcard fallback for registered claim types when negative scope is unclosed or truncated",
@@ -155,6 +167,7 @@
         "proven_present",
         "proven_absent",
         "configured_intent_only",
+        "observed_raw_excerpt",
         "inconclusive",
         "not_collected",
         "truncated"
@@ -173,6 +186,7 @@
         "proven_present",
         "proven_absent",
         "configured_intent_only",
+        "observed_raw_excerpt",
         "inconclusive",
         "not_collected",
         "truncated"
@@ -191,6 +205,7 @@
         "proven_present",
         "proven_absent",
         "configured_intent_only",
+        "observed_raw_excerpt",
         "inconclusive",
         "not_collected",
         "truncated"

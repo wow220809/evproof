@@ -193,3 +193,49 @@ func TestMCPServer_ToolsAndErrorEdgeCases(t *testing.T) {
 	}
 	checkErrCode(strings.TrimSpace(nilOut.String()), -32603)
 }
+
+func TestMCPServer_WithCapabilityCatalog(t *testing.T) {
+	l := ledger.New(nil)
+	ev, err := l.Append(ir.EvidenceAtom{
+		Plane:    ir.PlaneContainerMerged,
+		Strength: ir.StrengthProvenPresent,
+		Subject:  ir.Subject{TargetID: "img-1", Component: "nginx"},
+		Provenance: ir.Provenance{
+			Path:          "/usr/sbin/nginx",
+			ContentSHA256: "abc",
+			Evaluator:     "bin@1",
+		},
+		Facts: []ir.Fact{{Key: "nginx.cve_affected", Polarity: ir.TruthTrue}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := verifier.NewDefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := verifier.NewDefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_claim","arguments":{"claim_id":"c-cat","claim_type":"core.public_exploitability","verdict":"CONFIRMED","cited_evidence_ids":["` + ev.ID + `"],"derivation":{"kind":"fact_ref","evidence_ids":["` + ev.ID + `"],"fact_key":"nginx.cve_affected"}}}}`,
+	}
+	var out bytes.Buffer
+	srv := mcp.NewServerWithCatalog(l, reg, cat)
+	if err := srv.Serve(strings.NewReader(strings.Join(reqs, "\n")+"\n"), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], "hids_query_runtime") {
+		t.Fatalf("expected list_capabilities to contain hids_query_runtime, got %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "suggested_producers") || !strings.Contains(lines[1], "hids_query_runtime") {
+		t.Fatalf("expected submit_claim remediation to be enriched with suggested_producers, got %s", lines[1])
+	}
+}

@@ -1,0 +1,5 @@
+PermitRootLogin no
+PasswordAuthentication no
+
+Match Address 198.51.100.0/24
+    PermitRootLogin yes

@@ -318,7 +318,7 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 		t.Fatalf("NewServerWithOptions: %v", err)
 	}
 
-	// Step 1: tools/list must advertise all 10 tools.
+	// Step 1: tools/list must advertise all 12 tools.
 	var out1 bytes.Buffer
 	if err := srv.Serve(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &out1); err != nil {
 		t.Fatal(err)
@@ -333,11 +333,11 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 	if err := json.Unmarshal(out1.Bytes(), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResp.Result.Tools) != 10 {
-		t.Fatalf("expected 10 tools in snapshot mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 12 {
+		t.Fatalf("expected 12 tools in snapshot mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
 	}
 
-	// Step 2: Run all 4 evaluators + disk_read_range and parse returned EvidenceAtoms.
+	// Step 2: Run all 4 evaluators + disk_list_dir + disk_glob + disk_read_range and parse returned EvidenceAtoms.
 	callToolAtom := func(id int, tool string, argsJSON string) ir.EvidenceAtom {
 		t.Helper()
 		req := `{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + argsJSON + `}}` + "\n"
@@ -374,7 +374,18 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 	sshdAtom := callToolAtom(2, "sshd_eval_config", `{}`)
 	redisAtom := callToolAtom(3, "redis_eval_config", `{}`)
 	k8sAtom := callToolAtom(4, "k8snode_eval_config", `{}`)
-	excerptAtom := callToolAtom(5, "disk_read_range", `{"path":"/opt/app/start.sh","start_line":1,"max_lines":10}`)
+	dirAtom := callToolAtom(5, "disk_list_dir", `{"path":"/opt/app","offset":0,"max_entries":50}`)
+	globAtom := callToolAtom(6, "disk_glob", `{"pattern":"/opt/app/*.sh","max_matches":50}`)
+	excerptAtom := callToolAtom(7, "disk_read_range", `{"path":"/opt/app/start.sh","start_line":1,"max_lines":10}`)
+
+	if dirAtom.Strength != ir.StrengthObservedRawExcerpt || globAtom.Strength != ir.StrengthObservedRawExcerpt {
+		t.Fatalf("expected observed_raw_excerpt for dir/glob, got %s / %s", dirAtom.Strength, globAtom.Strength)
+	}
+	dirObs, _ := dirAtom.FindFact("fs.dir.observed")
+	globMatched, _ := globAtom.FindFact("fs.glob.matched")
+	if dirObs.Value != true || globMatched.Value != true {
+		t.Fatalf("expected dir observed=true & glob matched=true, got %+v / %+v", dirObs, globMatched)
+	}
 
 	if nginxAtom.Subject.Component != "nginx" || sshdAtom.Subject.Component != "sshd" || redisAtom.Subject.Component != "redis" || k8sAtom.Subject.Component != "k8snode" {
 		t.Fatalf("unexpected evaluator components: %s %s %s %s", nginxAtom.Subject.Component, sshdAtom.Subject.Component, redisAtom.Subject.Component, k8sAtom.Subject.Component)
@@ -396,14 +407,16 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"submit_claim","arguments":{"claim_id":"c-ai-over","claim_type":"core.static_config_intent","verdict":"INTENT_ONLY","cited_evidence_ids":["` + excerptAtom.ID + `"],"derivation":{"kind":"fact_ref","evidence_ids":["` + excerptAtom.ID + `"],"fact_key":"fs.excerpt.observed"}}}}`,
 		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/shadow"}}}`,
 		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"nginx_eval_config","arguments":{"main_config":"/etc/nginx/no-such-file.conf"}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/no/such/dir"}}}`,
+		`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/nonexistent/[bad"}}}`,
 	}
 	var outClaims bytes.Buffer
 	if err := srv.Serve(strings.NewReader(strings.Join(claims, "\n")+"\n"), &outClaims); err != nil {
 		t.Fatal(err)
 	}
 	respLines := strings.Split(strings.TrimSpace(outClaims.String()), "\n")
-	if len(respLines) != 6 {
-		t.Fatalf("expected 6 responses, got %d:\n%s", len(respLines), outClaims.String())
+	if len(respLines) != 8 {
+		t.Fatalf("expected 8 responses, got %d:\n%s", len(respLines), outClaims.String())
 	}
 
 	decodeReport := func(line string) verifier.VerificationReport {
@@ -438,9 +451,10 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 		t.Fatalf("expected observed_raw_excerpt rejected for core.static_config_intent")
 	}
 
-	// Sensitive /etc/shadow refusal and missing-file evaluator error must return IsError=true without leaking host root!
+	// Sensitive /etc/shadow refusal, missing-file evaluator error, missing-dir listing, and malformed glob
+	// must return IsError=true without leaking host root!
 	realRoot, _ := filepath.EvalSymlinks(root)
-	for _, errResp := range []string{respLines[4], respLines[5]} {
+	for _, errResp := range []string{respLines[4], respLines[5], respLines[6], respLines[7]} {
 		if !strings.Contains(errResp, `"isError":true`) {
 			t.Errorf("expected isError:true in %s", errResp)
 		}
@@ -487,22 +501,24 @@ func TestMCPServer_SnapshotToolsValidationAndSecurity(t *testing.T) {
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nginx_eval_config","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/hostname"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/*"}}}`,
 	}
 	var roOut bytes.Buffer
 	if err := roSrv.Serve(strings.NewReader(strings.Join(roReqs, "\n")+"\n"), &roOut); err != nil {
 		t.Fatal(err)
 	}
 	roLines := strings.Split(strings.TrimSpace(roOut.String()), "\n")
-	if len(roLines) != 4 {
-		t.Fatalf("expected 4 responses, got %d", len(roLines))
+	if len(roLines) != 6 {
+		t.Fatalf("expected 6 responses, got %d", len(roLines))
 	}
-	if strings.Contains(roLines[0], "nginx_eval_config") || strings.Contains(roLines[0], "disk_read_range") {
+	if strings.Contains(roLines[0], "nginx_eval_config") || strings.Contains(roLines[0], "disk_read_range") || strings.Contains(roLines[0], "disk_list_dir") || strings.Contains(roLines[0], "disk_glob") {
 		t.Fatalf("read-only mode must NOT advertise snapshot tools: %s", roLines[0])
 	}
 	if !strings.Contains(roLines[1], `[]`) {
 		t.Fatalf("expected nil catalog list_capabilities to return [], got %s", roLines[1])
 	}
-	for _, idx := range []int{2, 3} {
+	for _, idx := range []int{2, 3, 4, 5} {
 		if !strings.Contains(roLines[idx], `-32602`) {
 			t.Errorf("expected -32602 when calling disabled snapshot tool, got %s", roLines[idx])
 		}
@@ -541,6 +557,19 @@ func TestMCPServer_SnapshotToolsValidationAndSecurity(t *testing.T) {
 		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"k8snode_eval_config","arguments":{"service_dirs":["/etc/systemd/../../etc"]}}}`,
 		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"k8snode_eval_config","arguments":{"service_dirs":` + string(tooManyJSON) + `}}}`,
 		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"k8snode_eval_config","arguments":{"unit_name":"../kubelet.service"}}}`,
+		`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"disk_list_dir","arguments":null}}`,
+		`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/","offset":-1}}}`,
+		`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/","max_entries":0}}}`,
+		`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/","max_entries":201}}}`,
+		`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/etc/../../etc"}}}`,
+		`{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/","unknown":1}}}`,
+		`{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"disk_glob","arguments":null}}`,
+		`{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"disk_glob","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/*","max_matches":0}}}`,
+		`{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/*","max_matches":201}}}`,
+		`{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/etc/../*"}}}`,
+		`{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/*","unknown":true}}}`,
 	}
 	var badOut bytes.Buffer
 	if err := snapSrv.Serve(strings.NewReader(strings.Join(badCalls, "\n")+"\n"), &badOut); err != nil {

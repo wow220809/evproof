@@ -68,6 +68,22 @@
       "description": "Run deterministic Kubernetes node evaluator (systemd drop-ins, Kubelet 4-layer precedence & KEP-3983 --config-dir, and dynamic kube-apiserver Static Pod) over a read-only SnapshotFS"
     },
     {
+      "tool_name": "disk_list_dir",
+      "data_source": "readonly-disk",
+      "provides_planes": ["host_persisted", "container_merged"],
+      "cost_tier": "high",
+      "requires_approval": true,
+      "description": "Generic bounded read-only directory listing over mounted disk/image SnapshotFS for autonomous long-tail exploration"
+    },
+    {
+      "tool_name": "disk_glob",
+      "data_source": "readonly-disk",
+      "provides_planes": ["host_persisted", "container_merged"],
+      "cost_tier": "high",
+      "requires_approval": true,
+      "description": "Generic bounded read-only glob search over mounted disk/image SnapshotFS for autonomous long-tail exploration"
+    },
+    {
       "tool_name": "disk_read_range",
       "data_source": "readonly-disk",
       "provides_planes": ["host_persisted", "container_merged"],

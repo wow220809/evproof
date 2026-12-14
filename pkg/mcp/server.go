@@ -28,6 +28,10 @@ const (
 
 	maxDiskReadLines    = 500
 	defaultDiskReadLine = 100
+	maxDirEntriesLimit  = 200
+	defaultDirEntries   = 100
+	maxGlobMatchesLimit = 200
+	defaultGlobMatches  = 100
 	maxServiceDirsArg   = 16
 )
 
@@ -36,9 +40,9 @@ const (
 // By default (NewServer / NewServerWithCatalog), Server holds ONLY a read-only
 // ledger.Reader, PolicyRegistry, and optional CapabilityCatalog.
 // When an operator explicitly binds a root-confined read-only SnapshotFS and
-// session ledger.Writer via NewServerWithOptions, the 5 built-in deterministic
-// snapshot tools (nginx/sshd/redis/k8snode_eval_config and disk_read_range) are
-// exposed and append verified atoms to the in-memory session ledger.
+// session ledger.Writer via NewServerWithOptions, the 7 built-in deterministic
+// snapshot tools (nginx/sshd/redis/k8snode_eval_config, disk_list_dir, disk_glob,
+// and disk_read_range) are exposed and append verified atoms to the in-memory session ledger.
 type Server struct {
 	reader   ledger.Reader
 	writer   ledger.Writer
@@ -400,6 +404,33 @@ func (s *Server) toolSpecs() []toolSpec {
 				},
 			},
 			toolSpec{
+				Name:        "disk_list_dir",
+				Description: "List regular files and subdirectories (excluding symlinks) inside a virtual directory of the mounted read-only SnapshotFS with bounded pagination, appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path":        map[string]any{"type": "string", "description": "Virtual directory path inside the mounted SnapshotFS (e.g. / or /etc)"},
+						"offset":      map[string]any{"type": "integer", "minimum": 0, "description": "0-based entry offset for pagination (default 0)"},
+						"max_entries": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDirEntriesLimit, "description": "Maximum entries to return (default 100, max 200)"},
+					},
+					"required": []string{"path"},
+				},
+			},
+			toolSpec{
+				Name:        "disk_glob",
+				Description: "Match virtual paths inside the mounted read-only SnapshotFS using path.Match glob segments (refusing symlinks and failing closed if matches exceed SnapshotFS MaxGlobMatches), appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"pattern":     map[string]any{"type": "string", "description": "Virtual glob pattern inside the mounted SnapshotFS (e.g. /etc/nginx/conf.d/*.conf)"},
+						"max_matches": map[string]any{"type": "integer", "minimum": 1, "maximum": maxGlobMatchesLimit, "description": "Maximum matched paths to return (default 100, max 200)"},
+					},
+					"required": []string{"pattern"},
+				},
+			},
+			toolSpec{
 				Name:        "disk_read_range",
 				Description: "Read a bounded, secret-redacted line range from a file inside the mounted read-only SnapshotFS and append an observed_raw_excerpt EvidenceAtom to the session Ledger.",
 				InputSchema: map[string]any{
@@ -507,7 +538,7 @@ func (s *Server) callTool(params toolCallParams) (toolCallResult, *rpcError) {
 		}
 		return jsonTextResult(report, false)
 
-	case "nginx_eval_config", "sshd_eval_config", "redis_eval_config", "k8snode_eval_config", "disk_read_range":
+	case "nginx_eval_config", "sshd_eval_config", "redis_eval_config", "k8snode_eval_config", "disk_list_dir", "disk_glob", "disk_read_range":
 		if !s.snapshotEnabled() {
 			return toolCallResult{}, &rpcError{
 				Code:    -32602,
@@ -641,6 +672,64 @@ func (s *Server) callSnapshotTool(params toolCallParams) (toolCallResult, *rpcEr
 			opts.ServiceDirs = cleanDirs
 		}
 		atom, err := k8snode.Evaluate(s.writer, s.snapshot, opts)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "disk_list_dir":
+		var args struct {
+			Path       string `json:"path"`
+			Offset     *int   `json:"offset"`
+			MaxEntries *int   `json:"max_entries"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, false); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid disk_list_dir arguments: " + err.Error()}
+		}
+		cleanPath, err := snapshotfs.ValidateVirtualPath(args.Path)
+		if err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid path: " + err.Error()}
+		}
+		offset := 0
+		if args.Offset != nil {
+			if *args.Offset < 0 {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "offset must be >= 0"}
+			}
+			offset = *args.Offset
+		}
+		maxEntries := defaultDirEntries
+		if args.MaxEntries != nil {
+			if *args.MaxEntries < 1 || *args.MaxEntries > maxDirEntriesLimit {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("max_entries must be between 1 and %d", maxDirEntriesLimit)}
+			}
+			maxEntries = *args.MaxEntries
+		}
+		atom, err := snapshotfs.ObserveDirListing(s.writer, s.snapshot, cleanPath, offset, maxEntries)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "disk_glob":
+		var args struct {
+			Pattern    string `json:"pattern"`
+			MaxMatches *int   `json:"max_matches"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, false); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid disk_glob arguments: " + err.Error()}
+		}
+		cleanPattern, err := snapshotfs.ValidateVirtualPath(args.Pattern)
+		if err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid pattern: " + err.Error()}
+		}
+		maxMatches := defaultGlobMatches
+		if args.MaxMatches != nil {
+			if *args.MaxMatches < 1 || *args.MaxMatches > maxGlobMatchesLimit {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("max_matches must be between 1 and %d", maxGlobMatchesLimit)}
+			}
+			maxMatches = *args.MaxMatches
+		}
+		atom, err := snapshotfs.ObserveGlob(s.writer, s.snapshot, cleanPattern, maxMatches)
 		if err != nil {
 			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
 		}

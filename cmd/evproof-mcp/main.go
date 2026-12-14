@@ -43,7 +43,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&catalogFlag, "catalog", "default", "capability catalog: 'default' (embedded), 'none', or path to JSON file")
 	fs.BoolVar(&loadDomain, "domain-cloudsec", true, "load embedded domain-cloudsec policy pack")
 	fs.Var(&policyFiles, "policy", "path to additional policy pack JSON file (repeatable)")
-	fs.StringVar(&snapshotRoot, "snapshot-root", "", "optional read-only mounted root directory enabling snapshot evaluator and disk_read_range MCP tools")
+	fs.StringVar(&snapshotRoot, "snapshot-root", "", "optional read-only mounted root directory enabling snapshot evaluator and disk_list_dir/disk_glob/disk_read_range MCP tools")
 	fs.StringVar(&snapshotPlane, "snapshot-plane", string(ir.PlaneHostPersisted), "evidence plane for --snapshot-root (host_persisted, container_merged, or valid sub-plane)")
 	fs.StringVar(&snapshotID, "snapshot-id", "", "optional logical target_id for --snapshot-root (defaults to directory basename)")
 

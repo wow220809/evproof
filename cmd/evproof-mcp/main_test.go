@@ -63,7 +63,7 @@ func TestRun_CLIFlagsAndSnapshotLifecycle(t *testing.T) {
 		t.Fatalf("expected 5 tools in read-only CLI mode, got %d", len(roResp.Result.Tools))
 	}
 
-	// 6. Snapshot-enabled mode against real nginx corpus fs: tools/list exposes 10 tools and nginx_eval_config succeeds!
+	// 6. Snapshot-enabled mode against real nginx corpus fs: tools/list exposes 12 tools and nginx_eval_config succeeds!
 	nginxFS := filepath.Join("..", "..", "corpus", "nginx", "case-001-add-header-reset", "fs")
 	inReqs := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
@@ -93,8 +93,8 @@ func TestRun_CLIFlagsAndSnapshotLifecycle(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &snapList); err != nil {
 		t.Fatal(err)
 	}
-	if len(snapList.Result.Tools) != 10 {
-		t.Fatalf("expected 10 tools in snapshot CLI mode, got %d", len(snapList.Result.Tools))
+	if len(snapList.Result.Tools) != 12 {
+		t.Fatalf("expected 12 tools in snapshot CLI mode, got %d", len(snapList.Result.Tools))
 	}
 	var callWrap struct {
 		Result struct {

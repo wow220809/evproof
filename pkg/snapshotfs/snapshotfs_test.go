@@ -3,6 +3,7 @@ package snapshotfs_test
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -316,5 +317,242 @@ func TestValidateVirtualPathAndHostPathSanitization(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), realRoot) {
 		t.Errorf("ListDir error leaked host path: %v", err)
+	}
+}
+
+func TestObserveDirListingAndGlob_PaginationTruncationSecurityAndRoundTrip(t *testing.T) {
+	root := setupTestTree(t)
+	// Add an empty dir and Windows-like servicing Packages tree + symbol-only dir for gap ID tests.
+	mustMkdir := func(rel string) {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustMkdir("empty_dir")
+	mustMkdir("root")
+	mustWrite("root/f1.txt", "1")
+	mustWrite("root/f2.txt", "2")
+	mustMkdir("___")
+	mustWrite("___/a.txt", "a")
+	mustWrite("___/b.txt", "b")
+	mustWrite("Windows/servicing/Packages/Package_for_KB5137289~31bf3856ad364e35~amd64~~10.0.1.0.mum", "<assembly/>")
+	mustWrite("Windows/servicing/Packages/Package_for_KB5137289~31bf3856ad364e35~amd64~~10.0.1.0.cat", "cat")
+	mustWrite("Windows/servicing/Packages/Package_for_KB5000001~amd64~~10.0.1.0.mum", "<assembly/>")
+
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfs, err := snapshotfs.NewDirFS(root, "snap-explore", ir.PlaneHostPersisted, snapshotfs.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hmacKey := []byte("explore-roundtrip-hmac")
+	l := ledger.New(hmacKey)
+
+	// 1. Root listing "/" works cleanly and is observed_raw_excerpt.
+	rootAtom, err := snapshotfs.ObserveDirListing(l, sfs, "/", 0, 100)
+	if err != nil {
+		t.Fatalf("ObserveDirListing('/'): %v", err)
+	}
+	if rootAtom.Strength != ir.StrengthObservedRawExcerpt || len(rootAtom.CoverageGaps) != 0 {
+		t.Fatalf("unexpected rootAtom: strength=%s gaps=%+v", rootAtom.Strength, rootAtom.CoverageGaps)
+	}
+	obsRoot, _ := rootAtom.FindFact("fs.dir.observed")
+	if obsRoot.Value != true || obsRoot.Polarity != ir.TruthTrue {
+		t.Fatalf("expected fs.dir.observed=true/TRUE, got %+v", obsRoot)
+	}
+
+	// 2. Pagination & truncation (including math.MaxInt overflow safety).
+	page1, err := snapshotfs.ObserveDirListing(l, sfs, "/etc/nginx/conf.d", 0, 1)
+	if err != nil {
+		t.Fatalf("ObserveDirListing page1: %v", err)
+	}
+	if len(page1.CoverageGaps) != 1 || page1.CoverageGaps[0].Code != "DIR_LISTING_TRUNCATED" {
+		t.Fatalf("expected DIR_LISTING_TRUNCATED gap, got %+v", page1.CoverageGaps)
+	}
+	pageMax, err := snapshotfs.ObserveDirListing(l, sfs, "/etc/nginx/conf.d", 1, math.MaxInt)
+	if err != nil {
+		t.Fatalf("ObserveDirListing math.MaxInt: %v", err)
+	}
+	retMax, _ := pageMax.FindFact("fs.dir.returned_entries")
+	if retMax.Value != int64(1) {
+		t.Fatalf("expected returned_entries=1 on offset=1/maxInt, got %+v", retMax)
+	}
+
+	// 3. Out-of-range offset on non-empty dir -> fs.dir.observed=false/UNKNOWN + DIR_LISTING_TRUNCATED.
+	oobDir, err := snapshotfs.ObserveDirListing(l, sfs, "/etc/nginx/conf.d", 99, 10)
+	if err != nil {
+		t.Fatalf("ObserveDirListing OOB: %v", err)
+	}
+	oobFact, _ := oobDir.FindFact("fs.dir.observed")
+	if oobFact.Value != false || oobFact.Polarity != ir.TruthUnknown {
+		t.Fatalf("expected OOB dir observed=false/UNKNOWN, got %+v", oobFact)
+	}
+	if len(oobDir.CoverageGaps) != 1 || oobDir.CoverageGaps[0].Code != "DIR_LISTING_TRUNCATED" {
+		t.Fatalf("expected DIR_LISTING_TRUNCATED on OOB offset, got %+v", oobDir.CoverageGaps)
+	}
+
+	// 4. Truly empty directory with offset==0 AND offset>0 -> fs.dir.observed=false/FALSE, 0 gaps.
+	for _, off := range []int{0, 5} {
+		emptyDir, err := snapshotfs.ObserveDirListing(l, sfs, "/empty_dir", off, 10)
+		if err != nil {
+			t.Fatalf("ObserveDirListing empty_dir offset=%d: %v", off, err)
+		}
+		f, _ := emptyDir.FindFact("fs.dir.observed")
+		if f.Value != false || f.Polarity != ir.TruthFalse || len(emptyDir.CoverageGaps) != 0 {
+			t.Fatalf("empty_dir offset=%d: expected false/FALSE & 0 gaps, got fact=%+v gaps=%+v", off, f, emptyDir.CoverageGaps)
+		}
+	}
+
+	// 5. Missing dir error is sanitized (no host path leakage).
+	if _, err := snapshotfs.ObserveDirListing(l, sfs, "/no/such/dir", 0, 10); err == nil {
+		t.Fatal("expected missing dir error")
+	} else if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), realRoot) {
+		t.Fatalf("ObserveDirListing leaked host path: %v", err)
+	}
+
+	// 6. ObserveGlob Windows-style KB match + zero-match + symlink exclusion.
+	kbGlob, err := snapshotfs.ObserveGlob(l, sfs, "/Windows/servicing/Packages/*KB5137289*.mum", 10)
+	if err != nil {
+		t.Fatalf("ObserveGlob KB: %v", err)
+	}
+	kbMatched, _ := kbGlob.FindFact("fs.glob.matched")
+	if kbMatched.Value != true || kbMatched.Polarity != ir.TruthTrue || len(kbGlob.CoverageGaps) != 0 {
+		t.Fatalf("expected KB match true/TRUE with 0 gaps, got fact=%+v gaps=%+v", kbMatched, kbGlob.CoverageGaps)
+	}
+	zeroGlob, err := snapshotfs.ObserveGlob(l, sfs, "/Windows/servicing/Packages/*KB9999999*.mum", 10)
+	if err != nil {
+		t.Fatalf("ObserveGlob zero: %v", err)
+	}
+	zeroMatched, _ := zeroGlob.FindFact("fs.glob.matched")
+	if zeroMatched.Value != false || zeroMatched.Polarity != ir.TruthFalse {
+		t.Fatalf("expected zero match false/FALSE, got %+v", zeroMatched)
+	}
+	symGlob, err := snapshotfs.ObserveGlob(l, sfs, "/etc/nginx/linked_dir/*.conf", 10)
+	if err != nil {
+		t.Fatalf("ObserveGlob symlinked dir: %v", err)
+	}
+	symMatched, _ := symGlob.FindFact("fs.glob.matched")
+	if symMatched.Value != false || symMatched.Polarity != ir.TruthFalse {
+		t.Fatalf("expected symlinked dir glob to match 0 files, got %+v", symMatched)
+	}
+
+	// 7. Malformed trailing glob after nonexistent prefix MUST fail closed in BOTH DirFS.Glob and ObserveGlob.
+	if _, err := sfs.Glob("/nonexistent/[bad"); err == nil {
+		t.Fatal("expected DirFS.Glob('/nonexistent/[bad') to fail closed")
+	}
+	if _, err := snapshotfs.ObserveGlob(l, sfs, "/nonexistent/[bad", 10); err == nil {
+		t.Fatal("expected ObserveGlob('/nonexistent/[bad') to fail closed")
+	}
+
+	// 8. Truncated scopes ("/", "/root", "/*", "/*/*", "/etc/*", "/etc/*/*", "/___") MUST produce
+	// valid, non-double-dash, pairwise-distinct gap IDs so Gate 6 acknowledgments never collide.
+	dRootTrunc, err := snapshotfs.ObserveDirListing(l, sfs, "/", 0, 1)
+	if err != nil {
+		t.Fatalf("ObserveDirListing('/', max=1): %v", err)
+	}
+	dSlashRootTrunc, err := snapshotfs.ObserveDirListing(l, sfs, "/root", 0, 1)
+	if err != nil {
+		t.Fatalf("ObserveDirListing('/root', max=1): %v", err)
+	}
+	gStar, err := snapshotfs.ObserveGlob(l, sfs, "/*", 1)
+	if err != nil {
+		t.Fatalf("ObserveGlob('/*'): %v", err)
+	}
+	gStar2, err := snapshotfs.ObserveGlob(l, sfs, "/*/*", 1)
+	if err != nil {
+		t.Fatalf("ObserveGlob('/*/*'): %v", err)
+	}
+	mustWrite("etc/alpha.conf", "a")
+	mustWrite("etc/beta.conf", "b")
+	gEtc1, err := snapshotfs.ObserveGlob(l, sfs, "/etc/*", 1)
+	if err != nil {
+		t.Fatalf("ObserveGlob('/etc/*'): %v", err)
+	}
+	gEtc2, err := snapshotfs.ObserveGlob(l, sfs, "/etc/*/*", 1)
+	if err != nil {
+		t.Fatalf("ObserveGlob('/etc/*/*'): %v", err)
+	}
+	dUnder, err := snapshotfs.ObserveDirListing(l, sfs, "/___", 0, 1)
+	if err != nil {
+		t.Fatalf("ObserveDirListing('/___'): %v", err)
+	}
+	gapIDs := []string{
+		dRootTrunc.CoverageGaps[0].ID,
+		dSlashRootTrunc.CoverageGaps[0].ID,
+		gStar.CoverageGaps[0].ID,
+		gStar2.CoverageGaps[0].ID,
+		gEtc1.CoverageGaps[0].ID,
+		gEtc2.CoverageGaps[0].ID,
+		dUnder.CoverageGaps[0].ID,
+	}
+	seenGapIDs := make(map[string]bool, len(gapIDs))
+	for _, gid := range gapIDs {
+		if strings.Contains(gid, "--") {
+			t.Errorf("gap ID %q must not contain empty token '--'", gid)
+		}
+		if seenGapIDs[gid] {
+			t.Errorf("duplicate/colliding gap ID detected: %q (all=%v)", gid, gapIDs)
+		}
+		seenGapIDs[gid] = true
+	}
+
+	// 9. Verifier two-tier isolation: core.ai_assisted_finding ACCEPTED; REFUTED and static_config_intent REJECTED.
+	reg, err := verifier.NewDefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repAI := verifier.Verify(l, verifier.ClaimBundle{
+		ClaimID:          "exp-ai-ok",
+		ClaimType:        verifier.ClaimAIAssistedFinding,
+		Verdict:          verifier.VerdictConfirmed,
+		CitedEvidenceIDs: []string{kbGlob.ID},
+		Derivation:       verifier.Expr{Kind: verifier.ExprFactRef, EvidenceIDs: []string{kbGlob.ID}, FactKey: "fs.glob.matched"},
+	}, reg)
+	if !repAI.Accepted {
+		t.Fatalf("expected ObserveGlob accepted for core.ai_assisted_finding, got %+v", repAI.Violations)
+	}
+	repRefuted := verifier.Verify(l, verifier.ClaimBundle{
+		ClaimID:          "exp-refuted-reject",
+		ClaimType:        verifier.ClaimBinaryArtifact,
+		Verdict:          verifier.VerdictRefuted,
+		CitedEvidenceIDs: []string{zeroGlob.ID},
+		Derivation:       verifier.Expr{Kind: verifier.ExprFactRef, EvidenceIDs: []string{zeroGlob.ID}, FactKey: "fs.glob.matched"},
+	}, reg)
+	if repRefuted.Accepted {
+		t.Fatal("observed_raw_excerpt glob must NEVER pass closed-world REFUTED")
+	}
+	repStatic := verifier.Verify(l, verifier.ClaimBundle{
+		ClaimID:          "exp-static-reject",
+		ClaimType:        verifier.ClaimStaticConfigIntent,
+		Verdict:          verifier.VerdictIntentOnly,
+		CitedEvidenceIDs: []string{rootAtom.ID},
+		Derivation:       verifier.Expr{Kind: verifier.ExprFactRef, EvidenceIDs: []string{rootAtom.ID}, FactKey: "fs.dir.observed"},
+	}, reg)
+	if repStatic.Accepted {
+		t.Fatal("observed_raw_excerpt dir listing must NOT pass core.static_config_intent")
+	}
+
+	// 10. Ledger SaveJSONL / LoadJSONL digest & HMAC round-trip across non-empty and empty dir/glob atoms.
+	jsonlPath := filepath.Join(t.TempDir(), "explore-ledger.jsonl")
+	if err := l.SaveJSONL(jsonlPath); err != nil {
+		t.Fatalf("SaveJSONL: %v", err)
+	}
+	reloaded, err := ledger.LoadJSONL(jsonlPath, hmacKey)
+	if err != nil {
+		t.Fatalf("LoadJSONL round-trip failed: %v", err)
+	}
+	if len(reloaded.List()) != len(l.List()) {
+		t.Fatalf("reloaded atom count=%d, want %d", len(reloaded.List()), len(l.List()))
 	}
 }

@@ -323,12 +323,16 @@ func (d *DirFS) Glob(virtualPattern string) ([]string, error) {
 		return []string{"/"}, nil
 	}
 
-	current := []string{"/"}
-	for idx, pat := range parts {
-		// Validate pattern syntax upfront
+	// Validate every glob segment upfront so malformed trailing patterns (e.g. "/nonexistent/[bad")
+	// always fail closed rather than silently succeeding when an earlier prefix has zero matches.
+	for _, pat := range parts {
 		if _, err := path.Match(pat, ""); err != nil {
 			return nil, fmt.Errorf("invalid glob segment %q: %w", pat, err)
 		}
+	}
+
+	current := []string{"/"}
+	for idx, pat := range parts {
 		isLast := idx == len(parts)-1
 		var next []string
 		for _, base := range current {

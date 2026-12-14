@@ -29,7 +29,7 @@
   - **`sshd`**：遵循 OpenSSH First-Match-Wins、`Include` 展开、`Match` 条件块符号未知降级。
   - **`redis`**：Last-Write-Wins 配置合并、`bind` 与 `protected-mode` 组合逻辑、`requirepass` / `aclfile` / `user default` 认证状态机、高危 RCE 命令判定及零凭据回显。
   - **`k8snode`**：`systemd` unit/drop-in/glob/前缀语义解析、Kubelet 4 层覆盖优先级（`CLI > --config-dir (*.conf ONLY, KEP-3983 叶子合并) > --config YAML > 默认值`）、Go `pflag` 语义、纯 Go 有界 YAML 1.2 子集解析器，以及基于生效 `staticPodPath` 的动态 `kube-apiserver` Static Pod 发现。
-- **`pkg/mcp` 与 `cmd/evproof-mcp`**：最小 stdio MCP（JSON-RPC 2.0）服务端，暴露只读工具 `list_evidence`、`get_evidence`、`list_policies`、`list_capabilities` 及带缺口补采建议的 `submit_claim`。
+- **`pkg/mcp` 与 `cmd/evproof-mcp`**：最小 stdio MCP（JSON-RPC 2.0）服务端，默认以只读裁判模式暴露 `list_evidence`、`get_evidence`、`list_policies`、`list_capabilities` 及带缺口补采建议的 `submit_claim`。当通过 `--snapshot-root` 绑定外部只读挂载目录后，额外开放 5 个确定性只读取证工具（`nginx_eval_config`、`sshd_eval_config`、`redis_eval_config`、`k8snode_eval_config`、`disk_read_range`），产出的证据原子自动写入内存态会话账本（不修改磁盘上的 `--ledger` 文件）。
 - **`policies/`**：内嵌核心策略 `core.json`（含 `core.ai_assisted_finding`）、云安全领域策略 `domain-cloudsec.json`，以及默认能力目录 `catalog-default.json`（将跨平面运行时/控制面数据源如 HIDS、CSPM、KSPM 与只读磁盘求值器统一映射到证据平面与成本档位）。
 - **`scripts/check_hygiene.sh`**：Fail-Closed 公共仓库脱敏门禁，确保合成语料与测试中不包含 RFC1918 内网 IP、真实密钥前缀、PEM 私钥头或本地自定义禁用模式。
 
@@ -46,10 +46,11 @@ go test -race -v ./...
 # 2. 运行端到端“越权拒绝 -> 补证/降级 -> 裁决通过”演示
 go run ./cmd/evproof-demo
 
-# 3. 启动最小 stdio MCP 服务端（可选挂载已有 ledger JSONL 与自定义策略包）
+# 3. 启动 stdio MCP 服务端并绑定只读挂载目录（启用 4 个求值器 + disk_read_range 闭环取证）
 go run ./cmd/evproof-mcp \
-  --ledger /path/to/ledger.jsonl \
-  --policy /path/to/custom-pack.json
+  --snapshot-root ./corpus/k8snode/case-001-systemd-dropin-cli-overrides-yaml/fs \
+  --snapshot-plane host_persisted \
+  --snapshot-id demo-node-01
 ```
 
 ---

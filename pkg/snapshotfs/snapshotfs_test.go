@@ -2,6 +2,7 @@ package snapshotfs_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -262,5 +263,58 @@ func TestObserveRawExcerpt_BearerCookieURIRedactionAndBcryptRefusal(t *testing.T
 	}
 	if _, err := snapshotfs.ObserveRawExcerpt(l, sfs, "/opt/app/pem.txt", 1, 10); err == nil {
 		t.Fatal("expected PRIVATE KEY content file to be refused")
+	}
+}
+
+func TestValidateVirtualPathAndHostPathSanitization(t *testing.T) {
+	// ValidateVirtualPath accepts valid paths and normalizes them.
+	clean, err := snapshotfs.ValidateVirtualPath("/etc/nginx/./nginx.conf")
+	if err != nil || clean != "/etc/nginx/nginx.conf" {
+		t.Fatalf("expected /etc/nginx/nginx.conf, got %q err=%v", clean, err)
+	}
+	for _, bad := range []string{
+		"",
+		"   ",
+		"/etc/../etc/passwd",
+		`C:\Windows\win.ini`,
+		"/etc/nginx/nginx.conf\x00",
+		"/" + strings.Repeat("a", 4097),
+	} {
+		if _, err := snapshotfs.ValidateVirtualPath(bad); err == nil {
+			t.Errorf("expected ValidateVirtualPath(%q) to fail", bad)
+		}
+	}
+
+	// DirFS errors MUST preserve os.ErrNotExist AND NEVER leak host temp dir path.
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfs, err := snapshotfs.NewDirFS(root, "snap-san", ir.PlaneHostPersisted, snapshotfs.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err = sfs.ReadFile("/etc/does-not-exist.conf")
+	if err == nil {
+		t.Fatal("expected error reading missing file")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected errors.Is(err, os.ErrNotExist), got %v", err)
+	}
+	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), realRoot) {
+		t.Errorf("ReadFile error leaked host path: %v", err)
+	}
+
+	_, err = sfs.ListDir("/etc/no-such-dir")
+	if err == nil {
+		t.Fatal("expected error listing missing dir")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected errors.Is(err, os.ErrNotExist), got %v", err)
+	}
+	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), realRoot) {
+		t.Errorf("ListDir error leaked host path: %v", err)
 	}
 }

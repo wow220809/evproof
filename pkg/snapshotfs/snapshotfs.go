@@ -3,6 +3,7 @@ package snapshotfs
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -142,6 +143,40 @@ func splitVirtualPath(virtualPath string) ([]string, string, error) {
 	return parts, clean, nil
 }
 
+// ValidateVirtualPath validates a virtual SnapshotFS path before any path cleaning,
+// rejecting empty/whitespace-only strings, NUL bytes, backslashes, ".." traversal
+// segments, and paths exceeding 4096 bytes. Returns the canonical leading-slash path.
+func ValidateVirtualPath(virtualPath string) (string, error) {
+	if strings.TrimSpace(virtualPath) == "" {
+		return "", fmt.Errorf("empty virtual path")
+	}
+	_, clean, err := splitVirtualPath(virtualPath)
+	if err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
+// sanitizePathErr replaces any host filesystem path inside OS errors with the
+// corresponding virtual path while preserving os.ErrNotExist / os.ErrPermission.
+func (d *DirFS) sanitizePathErr(err error, virtualPath string) error {
+	if err == nil {
+		return nil
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return &os.PathError{
+			Op:   pe.Op,
+			Path: virtualPath,
+			Err:  pe.Err,
+		}
+	}
+	if d.rootReal != "" && strings.Contains(err.Error(), d.rootReal) {
+		return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), d.rootReal, "<snapshot-root>"))
+	}
+	return err
+}
+
 // resolveConfined walks each component beneath d.rootReal using os.Lstat, refusing
 // any symlink (intermediate or leaf) fail-closed.
 func (d *DirFS) resolveConfined(virtualPath string) (hostPath string, lstatInfo os.FileInfo, err error) {
@@ -153,21 +188,22 @@ func (d *DirFS) resolveConfined(virtualPath string) (hostPath string, lstatInfo 
 	if len(parts) == 0 {
 		info, err := os.Lstat(cur)
 		if err != nil {
-			return "", nil, err
+			return "", nil, d.sanitizePathErr(err, "/")
 		}
 		return cur, info, nil
 	}
 	for i, seg := range parts {
 		cur = filepath.Join(cur, seg)
+		vstep := "/" + strings.Join(parts[:i+1], "/")
 		info, err := os.Lstat(cur)
 		if err != nil {
-			return "", nil, err
+			return "", nil, d.sanitizePathErr(err, vstep)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", nil, fmt.Errorf("symlink refused at %q", "/"+strings.Join(parts[:i+1], "/"))
+			return "", nil, fmt.Errorf("symlink refused at %q", vstep)
 		}
 		if i < len(parts)-1 && !info.IsDir() {
-			return "", nil, fmt.Errorf("non-directory intermediate component at %q", "/"+strings.Join(parts[:i+1], "/"))
+			return "", nil, fmt.Errorf("non-directory intermediate component at %q", vstep)
 		}
 		lstatInfo = info
 	}
@@ -202,13 +238,13 @@ func (d *DirFS) ReadFile(virtualPath string) ([]byte, string, error) {
 
 	f, err := os.Open(hostPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", d.sanitizePathErr(err, virtualPath)
 	}
 	defer f.Close()
 
 	fstatInfo, err := f.Stat()
 	if err != nil {
-		return nil, "", err
+		return nil, "", d.sanitizePathErr(err, virtualPath)
 	}
 	if !os.SameFile(lstatInfo, fstatInfo) || !fstatInfo.Mode().IsRegular() {
 		return nil, "", fmt.Errorf("file identity changed or non-regular on open: %q", virtualPath)
@@ -220,7 +256,7 @@ func (d *DirFS) ReadFile(virtualPath string) ([]byte, string, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(f, capBytes+1))
 	if err != nil {
-		return nil, "", err
+		return nil, "", d.sanitizePathErr(err, virtualPath)
 	}
 	if int64(len(data)) > d.limits.MaxFileBytes {
 		return nil, "", fmt.Errorf("file %q exceeds max file size (%d bytes)", virtualPath, d.limits.MaxFileBytes)
@@ -251,7 +287,7 @@ func (d *DirFS) ListDir(virtualPath string) ([]DirEntry, error) {
 	}
 	entries, err := os.ReadDir(hostPath)
 	if err != nil {
-		return nil, err
+		return nil, d.sanitizePathErr(err, virtualPath)
 	}
 	out := make([]DirEntry, 0, len(entries))
 	for _, ent := range entries {

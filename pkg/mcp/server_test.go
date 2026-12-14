@@ -3,6 +3,9 @@ package mcp_test
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +13,7 @@ import (
 	"github.com/wow220809/evproof/pkg/ir"
 	"github.com/wow220809/evproof/pkg/ledger"
 	"github.com/wow220809/evproof/pkg/mcp"
+	"github.com/wow220809/evproof/pkg/snapshotfs"
 	"github.com/wow220809/evproof/pkg/verifier"
 	"github.com/wow220809/evproof/policies"
 )
@@ -237,5 +241,318 @@ func TestMCPServer_WithCapabilityCatalog(t *testing.T) {
 	}
 	if !strings.Contains(lines[1], "suggested_producers") || !strings.Contains(lines[1], "hids_query_runtime") {
 		t.Fatalf("expected submit_claim remediation to be enriched with suggested_producers, got %s", lines[1])
+	}
+}
+
+func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
+	reg, err := verifier.NewDefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.LoadPackJSON(policies.DomainCloudSecPackJSON); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := verifier.NewDefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a single combined snapshot tree by copying corpus fixtures for all 4 evaluators + an app script for disk_read_range.
+	root := t.TempDir()
+	corpusRoots := []string{
+		filepath.Join("..", "..", "corpus", "nginx", "case-001-add-header-reset", "fs"),
+		filepath.Join("..", "..", "corpus", "sshd", "case-001-first-match-wins", "fs"),
+		filepath.Join("..", "..", "corpus", "redis", "case-001-bind-override-and-empty-pass", "fs"),
+		filepath.Join("..", "..", "corpus", "k8snode", "case-001-systemd-dropin-cli-overrides-yaml", "fs"),
+	}
+	for _, srcRoot := range corpusRoots {
+		err := filepath.Walk(srcRoot, func(p string, info os.FileInfo, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			rel, err := filepath.Rel(srcRoot, p)
+			if err != nil {
+				return err
+			}
+			dst := filepath.Join(root, rel)
+			if info.IsDir() {
+				return os.MkdirAll(dst, 0o755)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(dst, data, 0o644)
+		})
+		if err != nil {
+			t.Fatalf("copy corpus %s: %v", srcRoot, err)
+		}
+	}
+	// Add a custom file for disk_read_range + a sensitive file that must be refused.
+	if err := os.MkdirAll(filepath.Join(root, "opt", "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "opt", "app", "start.sh"), []byte("#!/bin/sh\nAPI_TOKEN=SYNTH_LEAK_GUARD_42\nexec /usr/bin/app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc", "shadow"), []byte("root:$6$fakehash:19000:0:99999:7:::\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sfs, err := snapshotfs.NewDirFS(root, "node-closed-loop", ir.PlaneHostPersisted, snapshotfs.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := ledger.New([]byte("closed-loop-key"))
+	srv, err := mcp.NewServerWithOptions(mcp.ServerOptions{
+		Reader:   l,
+		Writer:   l,
+		Registry: reg,
+		Catalog:  cat,
+		Snapshot: sfs,
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithOptions: %v", err)
+	}
+
+	// Step 1: tools/list must advertise all 10 tools.
+	var out1 bytes.Buffer
+	if err := srv.Serve(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &out1); err != nil {
+		t.Fatal(err)
+	}
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out1.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Result.Tools) != 10 {
+		t.Fatalf("expected 10 tools in snapshot mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	}
+
+	// Step 2: Run all 4 evaluators + disk_read_range and parse returned EvidenceAtoms.
+	callToolAtom := func(id int, tool string, argsJSON string) ir.EvidenceAtom {
+		t.Helper()
+		req := `{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + argsJSON + `}}` + "\n"
+		var buf bytes.Buffer
+		if err := srv.Serve(strings.NewReader(req), &buf); err != nil {
+			t.Fatalf("Serve %s: %v", tool, err)
+		}
+		var wrap struct {
+			Error *struct {
+				Code    int
+				Message string
+			} `json:"error"`
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &wrap); err != nil {
+			t.Fatalf("decode %s response: %v (%s)", tool, err, buf.String())
+		}
+		if wrap.Error != nil || wrap.Result.IsError || len(wrap.Result.Content) == 0 {
+			t.Fatalf("tool %s failed unexpectedly: %s", tool, buf.String())
+		}
+		var atom ir.EvidenceAtom
+		if err := json.Unmarshal([]byte(wrap.Result.Content[0].Text), &atom); err != nil {
+			t.Fatalf("decode atom from %s: %v", tool, err)
+		}
+		return atom
+	}
+
+	nginxAtom := callToolAtom(1, "nginx_eval_config", `{}`)
+	sshdAtom := callToolAtom(2, "sshd_eval_config", `{}`)
+	redisAtom := callToolAtom(3, "redis_eval_config", `{}`)
+	k8sAtom := callToolAtom(4, "k8snode_eval_config", `{}`)
+	excerptAtom := callToolAtom(5, "disk_read_range", `{"path":"/opt/app/start.sh","start_line":1,"max_lines":10}`)
+
+	if nginxAtom.Subject.Component != "nginx" || sshdAtom.Subject.Component != "sshd" || redisAtom.Subject.Component != "redis" || k8sAtom.Subject.Component != "k8snode" {
+		t.Fatalf("unexpected evaluator components: %s %s %s %s", nginxAtom.Subject.Component, sshdAtom.Subject.Component, redisAtom.Subject.Component, k8sAtom.Subject.Component)
+	}
+	if excerptAtom.Strength != ir.StrengthObservedRawExcerpt {
+		t.Fatalf("expected observed_raw_excerpt, got %s", excerptAtom.Strength)
+	}
+	excerptRaw, _ := json.Marshal(excerptAtom)
+	if strings.Contains(string(excerptRaw), "SYNTH_LEAK_GUARD_42") {
+		t.Fatalf("secret leaked in disk_read_range atom: %s", string(excerptRaw))
+	}
+
+	// Step 3: Verify closed-loop submit_claim on k8snode atom (runtime overreach rejected -> static intent accepted)
+	// and disk_read_range atom (ai_assisted_finding accepted, static_config_intent rejected).
+	claims := []string{
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"submit_claim","arguments":{"claim_id":"c-over","claim_type":"core.effective_runtime_cfg","verdict":"CONFIRMED","cited_evidence_ids":["` + k8sAtom.ID + `"],"derivation":{"kind":"fact_ref","evidence_ids":["` + k8sAtom.ID + `"],"fact_key":"k8s.kubelet.anonymous_auth"}}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"submit_claim","arguments":{"claim_id":"c-ok","claim_type":"core.static_config_intent","verdict":"INTENT_ONLY","cited_evidence_ids":["` + k8sAtom.ID + `"],"derivation":{"kind":"fact_ref","evidence_ids":["` + k8sAtom.ID + `"],"fact_key":"k8s.kubelet.anonymous_auth"}}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"submit_claim","arguments":{"claim_id":"c-ai","claim_type":"core.ai_assisted_finding","verdict":"CONFIRMED","cited_evidence_ids":["` + excerptAtom.ID + `"],"derivation":{"kind":"fact_ref","evidence_ids":["` + excerptAtom.ID + `"],"fact_key":"fs.excerpt.observed"}}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"submit_claim","arguments":{"claim_id":"c-ai-over","claim_type":"core.static_config_intent","verdict":"INTENT_ONLY","cited_evidence_ids":["` + excerptAtom.ID + `"],"derivation":{"kind":"fact_ref","evidence_ids":["` + excerptAtom.ID + `"],"fact_key":"fs.excerpt.observed"}}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/shadow"}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"nginx_eval_config","arguments":{"main_config":"/etc/nginx/no-such-file.conf"}}}`,
+	}
+	var outClaims bytes.Buffer
+	if err := srv.Serve(strings.NewReader(strings.Join(claims, "\n")+"\n"), &outClaims); err != nil {
+		t.Fatal(err)
+	}
+	respLines := strings.Split(strings.TrimSpace(outClaims.String()), "\n")
+	if len(respLines) != 6 {
+		t.Fatalf("expected 6 responses, got %d:\n%s", len(respLines), outClaims.String())
+	}
+
+	decodeReport := func(line string) verifier.VerificationReport {
+		t.Helper()
+		var w struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &w); err != nil {
+			t.Fatal(err)
+		}
+		var rep verifier.VerificationReport
+		if err := json.Unmarshal([]byte(w.Result.Content[0].Text), &rep); err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+
+	if rep := decodeReport(respLines[0]); rep.Accepted || !strings.Contains(respLines[0], "hids_query_runtime") {
+		t.Fatalf("expected c-over rejected with hids_query_runtime remediation, got %s", respLines[0])
+	}
+	if rep := decodeReport(respLines[1]); !rep.Accepted || rep.ComputedTruth != ir.TruthTrue {
+		t.Fatalf("expected c-ok accepted TRUE, got %+v", rep)
+	}
+	if rep := decodeReport(respLines[2]); !rep.Accepted {
+		t.Fatalf("expected c-ai accepted, got %+v", rep)
+	}
+	if rep := decodeReport(respLines[3]); rep.Accepted {
+		t.Fatalf("expected observed_raw_excerpt rejected for core.static_config_intent")
+	}
+
+	// Sensitive /etc/shadow refusal and missing-file evaluator error must return IsError=true without leaking host root!
+	realRoot, _ := filepath.EvalSymlinks(root)
+	for _, errResp := range []string{respLines[4], respLines[5]} {
+		if !strings.Contains(errResp, `"isError":true`) {
+			t.Errorf("expected isError:true in %s", errResp)
+		}
+		if strings.Contains(errResp, root) || (realRoot != "" && strings.Contains(errResp, realRoot)) {
+			t.Errorf("tool error leaked host snapshot root path: %s", errResp)
+		}
+	}
+}
+
+func TestMCPServer_SnapshotToolsValidationAndSecurity(t *testing.T) {
+	reg, err := verifier.NewDefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := ledger.New(nil)
+	root := t.TempDir()
+	sfs, err := snapshotfs.NewDirFS(root, "node-val", ir.PlaneHostPersisted, snapshotfs.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. NewServerWithOptions fail-closed invariants (including typed-nil interface!).
+	var typedNilSFS *snapshotfs.DirFS
+	var typedNilLedger *ledger.Ledger
+	badOpts := []mcp.ServerOptions{
+		{Reader: nil, Registry: reg},
+		{Reader: typedNilLedger, Registry: reg},
+		{Reader: l, Registry: nil},
+		{Reader: l, Registry: reg, Snapshot: sfs, Writer: nil},
+		{Reader: l, Registry: reg, Snapshot: sfs, Writer: typedNilLedger},
+		{Reader: l, Registry: reg, Snapshot: nil, Writer: l},
+		{Reader: l, Registry: reg, Snapshot: typedNilSFS, Writer: l},
+	}
+	for i, opts := range badOpts {
+		if _, err := mcp.NewServerWithOptions(opts); err == nil {
+			t.Errorf("badOpts[%d]: expected NewServerWithOptions to fail closed", i)
+		}
+	}
+
+	// 2. Read-only mode: tools/list returns exactly 5 tools; calling snapshot tools returns -32602; nil catalog list_capabilities returns [].
+	roSrv := mcp.NewServer(l, reg)
+	roReqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_capabilities","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nginx_eval_config","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/hostname"}}}`,
+	}
+	var roOut bytes.Buffer
+	if err := roSrv.Serve(strings.NewReader(strings.Join(roReqs, "\n")+"\n"), &roOut); err != nil {
+		t.Fatal(err)
+	}
+	roLines := strings.Split(strings.TrimSpace(roOut.String()), "\n")
+	if len(roLines) != 4 {
+		t.Fatalf("expected 4 responses, got %d", len(roLines))
+	}
+	if strings.Contains(roLines[0], "nginx_eval_config") || strings.Contains(roLines[0], "disk_read_range") {
+		t.Fatalf("read-only mode must NOT advertise snapshot tools: %s", roLines[0])
+	}
+	if !strings.Contains(roLines[1], `[]`) {
+		t.Fatalf("expected nil catalog list_capabilities to return [], got %s", roLines[1])
+	}
+	for _, idx := range []int{2, 3} {
+		if !strings.Contains(roLines[idx], `-32602`) {
+			t.Errorf("expected -32602 when calling disabled snapshot tool, got %s", roLines[idx])
+		}
+	}
+
+	// 3. Snapshot mode adversarial argument validation -> all must return JSON-RPC -32602.
+	snapSrv, err := mcp.NewServerWithOptions(mcp.ServerOptions{
+		Reader:   l,
+		Writer:   l,
+		Registry: reg,
+		Snapshot: sfs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooManyDirs := make([]string, 17)
+	for i := range tooManyDirs {
+		tooManyDirs[i] = "/etc/systemd/system"
+	}
+	tooManyJSON, _ := json.Marshal(tooManyDirs)
+
+	badCalls := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"disk_read_range","arguments":null}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"disk_read_range","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/hosts","start_line":0}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/hosts","max_lines":0}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/hosts","max_lines":501}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/../etc/passwd"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/hosts","unknown_field":true}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nginx_eval_config","arguments":{"main_config":"/etc/nginx/../../etc/passwd"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"nginx_eval_config","arguments":{"prefix":"   "}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"nginx_eval_config","arguments":{"typo_field":"/etc/nginx/nginx.conf"}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sshd_eval_config","arguments":{"base_dir":"/etc/../../ssh"}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"redis_eval_config","arguments":{"main_config":"/etc/redis/../../redis.conf"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"k8snode_eval_config","arguments":{"service_dirs":[""]}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"k8snode_eval_config","arguments":{"service_dirs":["/etc/systemd/../../etc"]}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"k8snode_eval_config","arguments":{"service_dirs":` + string(tooManyJSON) + `}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"k8snode_eval_config","arguments":{"unit_name":"../kubelet.service"}}}`,
+	}
+	var badOut bytes.Buffer
+	if err := snapSrv.Serve(strings.NewReader(strings.Join(badCalls, "\n")+"\n"), &badOut); err != nil {
+		t.Fatal(err)
+	}
+	badLines := strings.Split(strings.TrimSpace(badOut.String()), "\n")
+	if len(badLines) != len(badCalls) {
+		t.Fatalf("expected %d responses, got %d", len(badCalls), len(badLines))
+	}
+	for i, line := range badLines {
+		if !strings.Contains(line, `-32602`) {
+			t.Errorf("badCalls[%d] expected -32602, got %s", i, line)
+		}
 	}
 }

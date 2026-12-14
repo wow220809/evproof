@@ -7,9 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
+	"strings"
 
+	"github.com/wow220809/evproof/pkg/evaluator/k8snode"
+	"github.com/wow220809/evproof/pkg/evaluator/nginx"
+	"github.com/wow220809/evproof/pkg/evaluator/redis"
+	"github.com/wow220809/evproof/pkg/evaluator/sshd"
 	"github.com/wow220809/evproof/pkg/ir"
 	"github.com/wow220809/evproof/pkg/ledger"
+	"github.com/wow220809/evproof/pkg/snapshotfs"
 	"github.com/wow220809/evproof/pkg/verifier"
 )
 
@@ -17,16 +24,36 @@ const (
 	MaxRequestLineBytes = 4 << 20 // 4 MiB hard cap per JSON-RPC line
 	ProtocolVersion     = "2024-11-05"
 	ServerName          = "evproof-mcp"
-	ServerVersion       = "0.3.0"
+	ServerVersion       = "0.4.0"
+
+	maxDiskReadLines    = 500
+	defaultDiskReadLine = 100
+	maxServiceDirsArg   = 16
 )
 
 // Server is a minimal, zero-dependency stdio MCP (JSON-RPC 2.0) server.
-// By design it holds ONLY a read-only ledger.Reader, PolicyRegistry, and optional CapabilityCatalog —
-// untrusted agents can NEVER write EvidenceAtoms through MCP.
+// Trust invariant: untrusted agents can NEVER submit raw or forged EvidenceAtoms.
+// By default (NewServer / NewServerWithCatalog), Server holds ONLY a read-only
+// ledger.Reader, PolicyRegistry, and optional CapabilityCatalog.
+// When an operator explicitly binds a root-confined read-only SnapshotFS and
+// session ledger.Writer via NewServerWithOptions, the 5 built-in deterministic
+// snapshot tools (nginx/sshd/redis/k8snode_eval_config and disk_read_range) are
+// exposed and append verified atoms to the in-memory session ledger.
 type Server struct {
 	reader   ledger.Reader
+	writer   ledger.Writer
 	registry *verifier.PolicyRegistry
 	catalog  *verifier.CapabilityCatalog
+	snapshot snapshotfs.SnapshotFS
+}
+
+// ServerOptions configures an MCP Server with optional read-only SnapshotFS tools.
+type ServerOptions struct {
+	Reader   ledger.Reader
+	Writer   ledger.Writer // optional; must be paired with Snapshot
+	Registry *verifier.PolicyRegistry
+	Catalog  *verifier.CapabilityCatalog
+	Snapshot snapshotfs.SnapshotFS // optional; must be paired with Writer
 }
 
 func NewServer(reader ledger.Reader, registry *verifier.PolicyRegistry) *Server {
@@ -42,6 +69,49 @@ func NewServerWithCatalog(reader ledger.Reader, registry *verifier.PolicyRegistr
 		registry: registry,
 		catalog:  catalog,
 	}
+}
+
+// NewServerWithOptions constructs a Server with fail-closed validation of its
+// dependencies (rejecting nil/typed-nil Reader, nil Registry, or unpaired Snapshot/Writer).
+func NewServerWithOptions(opts ServerOptions) (*Server, error) {
+	if isNilInterface(opts.Reader) {
+		return nil, fmt.Errorf("ledger reader must be non-nil")
+	}
+	if opts.Registry == nil {
+		return nil, fmt.Errorf("policy registry must be non-nil")
+	}
+	snapNil := isNilInterface(opts.Snapshot)
+	writerNil := isNilInterface(opts.Writer)
+	if snapNil != writerNil {
+		return nil, fmt.Errorf("snapshot and ledger writer must either both be set or both be nil")
+	}
+	s := &Server{
+		reader:   opts.Reader,
+		registry: opts.Registry,
+		catalog:  opts.Catalog,
+	}
+	if !snapNil {
+		s.snapshot = opts.Snapshot
+		s.writer = opts.Writer
+	}
+	return s, nil
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func (s *Server) snapshotEnabled() bool {
+	return s.snapshot != nil && s.writer != nil
 }
 
 type rpcRequest struct {
@@ -224,7 +294,7 @@ func (s *Server) handleLine(raw []byte) *rpcResponse {
 }
 
 func (s *Server) toolSpecs() []toolSpec {
-	return []toolSpec{
+	specs := []toolSpec{
 		{
 			Name:        "list_evidence",
 			Description: "List read-only summaries of all EvidenceAtoms currently recorded in the Ledger (ID, plane, strength, subject, fact keys, and gap/unknown IDs).",
@@ -278,6 +348,75 @@ func (s *Server) toolSpecs() []toolSpec {
 			},
 		},
 	}
+
+	if s.snapshotEnabled() {
+		specs = append(specs,
+			toolSpec{
+				Name:        "nginx_eval_config",
+				Description: "Run deterministic Nginx AST evaluator over the mounted read-only SnapshotFS and append the resulting EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"main_config": map[string]any{"type": "string", "description": "Virtual path to nginx.conf (default /etc/nginx/nginx.conf)"},
+						"prefix":      map[string]any{"type": "string", "description": "Virtual prefix directory for relative includes"},
+					},
+				},
+			},
+			toolSpec{
+				Name:        "sshd_eval_config",
+				Description: "Run deterministic OpenSSH sshd_config first-match-wins evaluator over the mounted read-only SnapshotFS and append the resulting EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"main_config": map[string]any{"type": "string", "description": "Virtual path to sshd_config (default /etc/ssh/sshd_config)"},
+						"base_dir":    map[string]any{"type": "string", "description": "Virtual base directory for relative Include patterns (default /etc/ssh)"},
+					},
+				},
+			},
+			toolSpec{
+				Name:        "redis_eval_config",
+				Description: "Run deterministic Redis redis.conf & aclfile evaluator over the mounted read-only SnapshotFS and append the resulting EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"main_config": map[string]any{"type": "string", "description": "Virtual path to redis.conf (default /etc/redis/redis.conf)"},
+						"base_dir":    map[string]any{"type": "string", "description": "Virtual base directory for relative include/aclfile paths"},
+					},
+				},
+			},
+			toolSpec{
+				Name:        "k8snode_eval_config",
+				Description: "Run deterministic Kubernetes node evaluator (systemd drop-ins, Kubelet 4-layer precedence & KEP-3983 --config-dir, dynamic kube-apiserver Static Pod) over the mounted read-only SnapshotFS and append the EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"unit_name":    map[string]any{"type": "string", "description": "Systemd unit name (default kubelet.service)"},
+						"service_dirs": map[string]any{"type": "array", "maxItems": maxServiceDirsArg, "items": map[string]any{"type": "string"}, "description": "Virtual systemd search directories in highest-to-lowest priority order"},
+					},
+				},
+			},
+			toolSpec{
+				Name:        "disk_read_range",
+				Description: "Read a bounded, secret-redacted line range from a file inside the mounted read-only SnapshotFS and append an observed_raw_excerpt EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path":       map[string]any{"type": "string", "description": "Virtual path inside the mounted SnapshotFS (never a host path)"},
+						"start_line": map[string]any{"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1)"},
+						"max_lines":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiskReadLines, "description": "Maximum lines to read (default 100, max 500)"},
+					},
+					"required": []string{"path"},
+				},
+			},
+		)
+	}
+
+	return specs
 }
 
 type evidenceSummary struct {
@@ -368,9 +507,206 @@ func (s *Server) callTool(params toolCallParams) (toolCallResult, *rpcError) {
 		}
 		return jsonTextResult(report, false)
 
+	case "nginx_eval_config", "sshd_eval_config", "redis_eval_config", "k8snode_eval_config", "disk_read_range":
+		if !s.snapshotEnabled() {
+			return toolCallResult{}, &rpcError{
+				Code:    -32602,
+				Message: fmt.Sprintf("snapshot tool %q is disabled: configure --snapshot-root to enable read-only snapshot tools", params.Name),
+			}
+		}
+		return s.callSnapshotTool(params)
+
 	default:
 		return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
 	}
+}
+
+func (s *Server) callSnapshotTool(params toolCallParams) (toolCallResult, *rpcError) {
+	switch params.Name {
+	case "nginx_eval_config":
+		var args struct {
+			MainConfig *string `json:"main_config"`
+			Prefix     *string `json:"prefix"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, true); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid nginx_eval_config arguments: " + err.Error()}
+		}
+		var opts nginx.Options
+		if args.MainConfig != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.MainConfig)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid main_config: " + err.Error()}
+			}
+			opts.MainConfig = clean
+		}
+		if args.Prefix != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.Prefix)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid prefix: " + err.Error()}
+			}
+			opts.Prefix = clean
+		}
+		atom, err := nginx.Evaluate(s.writer, s.snapshot, opts)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "sshd_eval_config":
+		var args struct {
+			MainConfig *string `json:"main_config"`
+			BaseDir    *string `json:"base_dir"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, true); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid sshd_eval_config arguments: " + err.Error()}
+		}
+		var opts sshd.Options
+		if args.MainConfig != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.MainConfig)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid main_config: " + err.Error()}
+			}
+			opts.MainConfig = clean
+		}
+		if args.BaseDir != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.BaseDir)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid base_dir: " + err.Error()}
+			}
+			opts.BaseDir = clean
+		}
+		atom, err := sshd.Evaluate(s.writer, s.snapshot, opts)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "redis_eval_config":
+		var args struct {
+			MainConfig *string `json:"main_config"`
+			BaseDir    *string `json:"base_dir"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, true); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid redis_eval_config arguments: " + err.Error()}
+		}
+		var opts redis.Options
+		if args.MainConfig != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.MainConfig)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid main_config: " + err.Error()}
+			}
+			opts.MainConfig = clean
+		}
+		if args.BaseDir != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.BaseDir)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid base_dir: " + err.Error()}
+			}
+			opts.BaseDir = clean
+		}
+		atom, err := redis.Evaluate(s.writer, s.snapshot, opts)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "k8snode_eval_config":
+		var args struct {
+			UnitName    *string  `json:"unit_name"`
+			ServiceDirs []string `json:"service_dirs"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, true); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid k8snode_eval_config arguments: " + err.Error()}
+		}
+		var opts k8snode.Options
+		if args.UnitName != nil {
+			u := strings.TrimSpace(*args.UnitName)
+			if u == "" || strings.ContainsAny(u, "/\\\x00") || u == "." || u == ".." || strings.Contains(u, "..") {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid unit_name"}
+			}
+			opts.UnitName = u
+		}
+		if len(args.ServiceDirs) > maxServiceDirsArg {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("service_dirs exceeds maximum of %d entries", maxServiceDirsArg)}
+		}
+		if len(args.ServiceDirs) > 0 {
+			cleanDirs := make([]string, 0, len(args.ServiceDirs))
+			for _, dir := range args.ServiceDirs {
+				clean, err := snapshotfs.ValidateVirtualPath(dir)
+				if err != nil {
+					return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid service_dirs entry: " + err.Error()}
+				}
+				cleanDirs = append(cleanDirs, clean)
+			}
+			opts.ServiceDirs = cleanDirs
+		}
+		atom, err := k8snode.Evaluate(s.writer, s.snapshot, opts)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "disk_read_range":
+		var args struct {
+			Path      string `json:"path"`
+			StartLine *int   `json:"start_line"`
+			MaxLines  *int   `json:"max_lines"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, false); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid disk_read_range arguments: " + err.Error()}
+		}
+		cleanPath, err := snapshotfs.ValidateVirtualPath(args.Path)
+		if err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid path: " + err.Error()}
+		}
+		startLine := 1
+		if args.StartLine != nil {
+			if *args.StartLine < 1 {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "start_line must be >= 1"}
+			}
+			startLine = *args.StartLine
+		}
+		maxLines := defaultDiskReadLine
+		if args.MaxLines != nil {
+			if *args.MaxLines < 1 || *args.MaxLines > maxDiskReadLines {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("max_lines must be between 1 and %d", maxDiskReadLines)}
+			}
+			maxLines = *args.MaxLines
+		}
+		atom, err := snapshotfs.ObserveRawExcerpt(s.writer, s.snapshot, cleanPath, startLine, maxLines)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	default:
+		return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
+	}
+}
+
+// decodeStrictObject decodes a JSON object strictly (DisallowUnknownFields + EOF check).
+// If allowEmptyOrNull is true, omitted/empty/null payloads succeed with zero-value dst.
+func decodeStrictObject(raw json.RawMessage, dst any, allowEmptyOrNull bool) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		if allowEmptyOrNull {
+			return nil
+		}
+		return fmt.Errorf("expected JSON object arguments")
+	}
+	if trimmed[0] != '{' {
+		return fmt.Errorf("expected JSON object arguments")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("unexpected trailing content")
+	}
+	return nil
 }
 
 func jsonTextResult(v any, isErr bool) (toolCallResult, *rpcError) {

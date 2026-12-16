@@ -224,10 +224,69 @@ func isSensitivePath(cleanPath string) bool {
 }
 
 func redactLine(s string) string {
+	if reShadowHash.MatchString(s) {
+		return "[REDACTED-SHADOW-HASH]"
+	}
 	s = reURICreds.ReplaceAllString(s, `${1}[REDACTED]@`)
 	s = reHeaderSecret.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = reKeyValueSecret.ReplaceAllString(s, `${1}[REDACTED]`)
 	return s
+}
+
+var (
+	rePEMBeginPrivate = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	rePEMEndPrivate   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+)
+
+// RedactSecretLines applies defense-in-depth multi-line secret redaction:
+//  1. Redacts full PEM private key blocks (including unterminated BEGIN..EOF blocks).
+//  2. Redacts full lines matching Unix shadow password hashes.
+//  3. Redacts URI credentials, Authorization/Cookie/X-Api-Key headers, and k=v secret tokens.
+func RedactSecretLines(text string) string {
+	return redactMultiline(text, true)
+}
+
+// RedactSecretValue redacts PEM private key blocks, shadow hashes, URI credentials, and
+// Authorization/Cookie/X-Api-Key headers inside standalone string values (e.g. JSON strings)
+// without rewriting benign key-value syntax.
+func RedactSecretValue(text string) string {
+	return redactMultiline(text, false)
+}
+
+func redactMultiline(text string, applyKV bool) string {
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	inPEM := false
+	for _, raw := range lines {
+		ln := strings.TrimSuffix(raw, "\r")
+		if inPEM {
+			if rePEMEndPrivate.MatchString(ln) {
+				inPEM = false
+			}
+			continue
+		}
+		if rePEMBeginPrivate.MatchString(ln) {
+			out = append(out, "[REDACTED-PRIVATE-KEY]")
+			if !rePEMEndPrivate.MatchString(ln) {
+				inPEM = true
+			}
+			continue
+		}
+		if reShadowHash.MatchString(ln) {
+			out = append(out, "[REDACTED-SHADOW-HASH]")
+			continue
+		}
+		ln = reURICreds.ReplaceAllString(ln, `${1}[REDACTED]@`)
+		ln = reHeaderSecret.ReplaceAllString(ln, `${1}[REDACTED]`)
+		if applyKV {
+			ln = reKeyValueSecret.ReplaceAllString(ln, `${1}[REDACTED]`)
+		}
+		out = append(out, ln)
+	}
+	return strings.Join(out, "\n")
 }
 
 func sanitizeIDToken(p string) string {

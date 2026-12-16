@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/wow220809/evproof/pkg/evaluator/k8setcd"
 	"github.com/wow220809/evproof/pkg/evaluator/k8snode"
 	"github.com/wow220809/evproof/pkg/evaluator/nginx"
 	"github.com/wow220809/evproof/pkg/evaluator/redis"
@@ -33,6 +34,8 @@ const (
 	maxGlobMatchesLimit = 200
 	defaultGlobMatches  = 100
 	maxServiceDirsArg   = 16
+	maxEtcdLimitArg     = 200
+	defaultEtcdLimitArg = 50
 )
 
 // Server is a minimal, zero-dependency stdio MCP (JSON-RPC 2.0) server.
@@ -40,9 +43,10 @@ const (
 // By default (NewServer / NewServerWithCatalog), Server holds ONLY a read-only
 // ledger.Reader, PolicyRegistry, and optional CapabilityCatalog.
 // When an operator explicitly binds a root-confined read-only SnapshotFS and
-// session ledger.Writer via NewServerWithOptions, the 7 built-in deterministic
-// snapshot tools (nginx/sshd/redis/k8snode_eval_config, disk_list_dir, disk_glob,
-// and disk_read_range) are exposed and append verified atoms to the in-memory session ledger.
+// session ledger.Writer via NewServerWithOptions, the 8 built-in deterministic
+// snapshot tools (nginx/sshd/redis/k8snode_eval_config, k8setcd_eval_routes,
+// disk_list_dir, disk_glob, and disk_read_range) are exposed and append verified
+// atoms to the in-memory session ledger.
 type Server struct {
 	reader   ledger.Reader
 	writer   ledger.Writer
@@ -404,6 +408,20 @@ func (s *Server) toolSpecs() []toolSpec {
 				},
 			},
 			toolSpec{
+				Name:        "k8setcd_eval_routes",
+				Description: "Run deterministic read-only offline Kubernetes etcd BoltDB route extractor over the mounted SnapshotFS strictly under a compile-time hardcoded routing key-prefix allowlist (hard-refusing /registry/secrets/), appending an EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"db_path":       map[string]any{"type": "string", "description": "Virtual path to etcd BoltDB snapshot file (default /var/lib/etcd/member/snap/db)"},
+						"prefix_filter": map[string]any{"type": "string", "description": "Optional sub-prefix filter; MUST be a sub-prefix of the hardcoded routing allowlist"},
+						"offset":        map[string]any{"type": "integer", "minimum": 0, "description": "0-based sorted object offset for pagination (default 0)"},
+						"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": maxEtcdLimitArg, "description": "Maximum objects to return (default 50, max 200)"},
+					},
+				},
+			},
+			toolSpec{
 				Name:        "disk_list_dir",
 				Description: "List regular files and subdirectories (excluding symlinks) inside a virtual directory of the mounted read-only SnapshotFS with bounded pagination, appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
 				InputSchema: map[string]any{
@@ -538,7 +556,7 @@ func (s *Server) callTool(params toolCallParams) (toolCallResult, *rpcError) {
 		}
 		return jsonTextResult(report, false)
 
-	case "nginx_eval_config", "sshd_eval_config", "redis_eval_config", "k8snode_eval_config", "disk_list_dir", "disk_glob", "disk_read_range":
+	case "nginx_eval_config", "sshd_eval_config", "redis_eval_config", "k8snode_eval_config", "k8setcd_eval_routes", "disk_list_dir", "disk_glob", "disk_read_range":
 		if !s.snapshotEnabled() {
 			return toolCallResult{}, &rpcError{
 				Code:    -32602,
@@ -672,6 +690,45 @@ func (s *Server) callSnapshotTool(params toolCallParams) (toolCallResult, *rpcEr
 			opts.ServiceDirs = cleanDirs
 		}
 		atom, err := k8snode.Evaluate(s.writer, s.snapshot, opts)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "k8setcd_eval_routes":
+		var args struct {
+			DBPath       *string `json:"db_path"`
+			PrefixFilter *string `json:"prefix_filter"`
+			Offset       *int    `json:"offset"`
+			Limit        *int    `json:"limit"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, true); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid k8setcd_eval_routes arguments: " + err.Error()}
+		}
+		opts := k8setcd.Options{Limit: defaultEtcdLimitArg}
+		if args.DBPath != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.DBPath)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid db_path: " + err.Error()}
+			}
+			opts.DBPath = clean
+		}
+		if args.PrefixFilter != nil {
+			opts.PrefixFilter = *args.PrefixFilter
+		}
+		if args.Offset != nil {
+			if *args.Offset < 0 {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "offset must be >= 0"}
+			}
+			opts.Offset = *args.Offset
+		}
+		if args.Limit != nil {
+			if *args.Limit < 1 || *args.Limit > maxEtcdLimitArg {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("limit must be between 1 and %d", maxEtcdLimitArg)}
+			}
+			opts.Limit = *args.Limit
+		}
+		atom, err := k8setcd.Evaluate(s.writer, s.snapshot, opts)
 		if err != nil {
 			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
 		}

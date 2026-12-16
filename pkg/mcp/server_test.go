@@ -318,7 +318,7 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 		t.Fatalf("NewServerWithOptions: %v", err)
 	}
 
-	// Step 1: tools/list must advertise all 12 tools.
+	// Step 1: tools/list must advertise all 13 tools.
 	var out1 bytes.Buffer
 	if err := srv.Serve(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &out1); err != nil {
 		t.Fatal(err)
@@ -333,8 +333,8 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 	if err := json.Unmarshal(out1.Bytes(), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResp.Result.Tools) != 12 {
-		t.Fatalf("expected 12 tools in snapshot mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 13 {
+		t.Fatalf("expected 13 tools in snapshot mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
 	}
 
 	// Step 2: Run all 4 evaluators + disk_list_dir + disk_glob + disk_read_range and parse returned EvidenceAtoms.
@@ -503,22 +503,23 @@ func TestMCPServer_SnapshotToolsValidationAndSecurity(t *testing.T) {
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"disk_read_range","arguments":{"path":"/etc/hostname"}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"disk_list_dir","arguments":{"path":"/"}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/*"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{}}}`,
 	}
 	var roOut bytes.Buffer
 	if err := roSrv.Serve(strings.NewReader(strings.Join(roReqs, "\n")+"\n"), &roOut); err != nil {
 		t.Fatal(err)
 	}
 	roLines := strings.Split(strings.TrimSpace(roOut.String()), "\n")
-	if len(roLines) != 6 {
-		t.Fatalf("expected 6 responses, got %d", len(roLines))
+	if len(roLines) != 7 {
+		t.Fatalf("expected 7 responses, got %d", len(roLines))
 	}
-	if strings.Contains(roLines[0], "nginx_eval_config") || strings.Contains(roLines[0], "disk_read_range") || strings.Contains(roLines[0], "disk_list_dir") || strings.Contains(roLines[0], "disk_glob") {
+	if strings.Contains(roLines[0], "nginx_eval_config") || strings.Contains(roLines[0], "k8setcd_eval_routes") || strings.Contains(roLines[0], "disk_read_range") || strings.Contains(roLines[0], "disk_list_dir") || strings.Contains(roLines[0], "disk_glob") {
 		t.Fatalf("read-only mode must NOT advertise snapshot tools: %s", roLines[0])
 	}
 	if !strings.Contains(roLines[1], `[]`) {
 		t.Fatalf("expected nil catalog list_capabilities to return [], got %s", roLines[1])
 	}
-	for _, idx := range []int{2, 3, 4, 5} {
+	for _, idx := range []int{2, 3, 4, 5, 6} {
 		if !strings.Contains(roLines[idx], `-32602`) {
 			t.Errorf("expected -32602 when calling disabled snapshot tool, got %s", roLines[idx])
 		}
@@ -570,6 +571,11 @@ func TestMCPServer_SnapshotToolsValidationAndSecurity(t *testing.T) {
 		`{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/*","max_matches":201}}}`,
 		`{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/etc/../*"}}}`,
 		`{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"disk_glob","arguments":{"pattern":"/*","unknown":true}}}`,
+		`{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{"db_path":"/var/../etc/passwd"}}}`,
+		`{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{"offset":-1}}}`,
+		`{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{"limit":0}}}`,
+		`{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{"limit":201}}}`,
+		`{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{"unknown_arg":true}}}`,
 	}
 	var badOut bytes.Buffer
 	if err := snapSrv.Serve(strings.NewReader(strings.Join(badCalls, "\n")+"\n"), &badOut); err != nil {
@@ -583,5 +589,26 @@ func TestMCPServer_SnapshotToolsValidationAndSecurity(t *testing.T) {
 		if !strings.Contains(line, `-32602`) {
 			t.Errorf("badCalls[%d] expected -32602, got %s", i, line)
 		}
+	}
+
+	// Verify k8setcd_eval_routes rejects /registry/secrets/ prefix_filter fail-closed (isError=true)
+	// and cleanly emits db_valid=false atom when default db is absent.
+	var etcdOut bytes.Buffer
+	etcdReqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{"prefix_filter":"/registry/secrets/"}}}`,
+		`{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"k8setcd_eval_routes","arguments":{}}}`,
+	}, "\n") + "\n"
+	if err := snapSrv.Serve(strings.NewReader(etcdReqs), &etcdOut); err != nil {
+		t.Fatal(err)
+	}
+	etcdLines := strings.Split(strings.TrimSpace(etcdOut.String()), "\n")
+	if len(etcdLines) != 2 {
+		t.Fatalf("expected 2 k8setcd responses, got %d", len(etcdLines))
+	}
+	if !strings.Contains(etcdLines[0], `"isError":true`) || !strings.Contains(etcdLines[0], `outside hardcoded routing allowlist`) {
+		t.Fatalf("expected /registry/secrets/ refusal, got %s", etcdLines[0])
+	}
+	if strings.Contains(etcdLines[1], `"isError":true`) || !strings.Contains(etcdLines[1], `ETCD_DB_UNREADABLE`) {
+		t.Fatalf("expected missing db_path to append ETCD_DB_UNREADABLE atom, got %s", etcdLines[1])
 	}
 }

@@ -556,3 +556,124 @@ func TestObserveDirListingAndGlob_PaginationTruncationSecurityAndRoundTrip(t *te
 		t.Fatalf("reloaded atom count=%d, want %d", len(reloaded.List()), len(l.List()))
 	}
 }
+
+func TestDirFSOpenReadOnlyAt(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "var", "lib", "etcd")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(sub, "db")
+	payload := []byte("0123456789ABCDEFhello-bbolt-test")
+	if err := os.WriteFile(dbFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, "escape.bin")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(sub, "leaf_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "dir_link")); err != nil {
+		t.Fatal(err)
+	}
+
+	sfs, err := snapshotfs.NewDirFS(root, "snap-rat", ir.PlaneHostPersisted, snapshotfs.Limits{MaxFiles: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rafs snapshotfs.ReaderAtFS = sfs
+
+	// 1. Valid ReadAt and exact size.
+	r, sz, cl, err := rafs.OpenReadOnlyAt("/var/lib/etcd/db")
+	if err != nil {
+		t.Fatalf("OpenReadOnlyAt valid file: %v", err)
+	}
+	defer cl.Close()
+	if sz != int64(len(payload)) {
+		t.Fatalf("size=%d, want %d", sz, len(payload))
+	}
+	buf := make([]byte, 16)
+	n, err := r.ReadAt(buf, 16)
+	if err != nil && err.Error() != "EOF" {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if n != 16 || string(buf) != "hello-bbolt-test" {
+		t.Fatalf("ReadAt got n=%d %q", n, string(buf))
+	}
+
+	// 2. Refuse leaf symlink, intermediate symlink, traversal, NUL, backslash, directory.
+	for _, bad := range []string{
+		"/var/lib/etcd/leaf_link",
+		"/dir_link/escape.bin",
+		"/var/../../etc/passwd",
+		"/var/lib/etcd/db\x00",
+		"/var\\lib\\etcd\\db",
+		"/var/lib/etcd",
+	} {
+		if _, _, cl2, err := rafs.OpenReadOnlyAt(bad); err == nil {
+			cl2.Close()
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+
+	// 3. Missing file error hides host path.
+	if _, _, _, err := rafs.OpenReadOnlyAt("/var/lib/etcd/nope"); err == nil {
+		t.Fatal("expected error for missing file")
+	} else if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), realRoot) {
+		t.Fatalf("error leaked host path: %v", err)
+	}
+
+	// 4. MaxFiles quota enforcement (1st open succeeded above, 2nd succeeds, 3rd must fail).
+	_, _, cl2, err := rafs.OpenReadOnlyAt("/var/lib/etcd/db")
+	if err != nil {
+		t.Fatalf("2nd OpenReadOnlyAt failed: %v", err)
+	}
+	cl2.Close()
+	if _, _, cl3, err := rafs.OpenReadOnlyAt("/var/lib/etcd/db"); err == nil {
+		cl3.Close()
+		t.Fatal("expected MaxFiles quota failure on 3rd open")
+	}
+}
+
+func TestRedactSecretLines(t *testing.T) {
+	in := strings.Join([]string{
+		"normal_key = normal_value",
+		"proxy = https://admin:supersecret@internal.local/api",
+		"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+		"api_token = \"tok_live_123456\"",
+		"root:$6$saltsalt$hashedpasswordvalue:19000:0:99999:7:::",
+		"-----BEGIN RSA PRIVATE KEY-----",
+		"MIIEpAIBAAKCAQEA0123456789abcdef",
+		"-----END RSA PRIVATE KEY-----",
+		"after_pem = ok",
+		"-----BEGIN PRIVATE KEY-----",
+		"UNTERMINATED_SECRET_BODY_LINE",
+	}, "\n")
+
+	got := snapshotfs.RedactSecretLines(in)
+	for _, leak := range []string{
+		"supersecret",
+		"eyJhbGciOiJIUzI1NiJ9",
+		"tok_live_123456",
+		"hashedpasswordvalue",
+		"MIIEpAIBAAKCAQEA0123456789abcdef",
+		"UNTERMINATED_SECRET_BODY_LINE",
+	} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("RedactSecretLines leaked %q in:\n%s", leak, got)
+		}
+	}
+	if !strings.Contains(got, "normal_key = normal_value") || !strings.Contains(got, "after_pem = ok") {
+		t.Fatalf("RedactSecretLines unexpectedly stripped benign lines:\n%s", got)
+	}
+	if !strings.Contains(got, "[REDACTED-PRIVATE-KEY]") {
+		t.Fatalf("expected [REDACTED-PRIVATE-KEY] marker in:\n%s", got)
+	}
+}

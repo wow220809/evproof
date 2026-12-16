@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	DefaultMaxFileBytes   int64 = 1 << 20  // 1 MiB per file
-	DefaultMaxTotalBytes  int64 = 16 << 20 // 16 MiB total per SnapshotFS session
-	DefaultMaxFiles       int   = 256
-	DefaultMaxGlobMatches int   = 256
+	DefaultMaxFileBytes      int64 = 1 << 20  // 1 MiB per file
+	DefaultMaxTotalBytes     int64 = 16 << 20 // 16 MiB total per SnapshotFS session
+	DefaultMaxFiles          int   = 256
+	DefaultMaxGlobMatches    int   = 256
+	maxRandomAccessFileBytes int64 = 16 << 30 // 16 GiB cap for read-only random-access binary stores (e.g. etcd snap/db)
 )
 
 // DirEntry describes a single entry in a virtual directory.
@@ -38,6 +39,13 @@ type SnapshotFS interface {
 	ReadFile(virtualPath string) (data []byte, sha256Hex string, err error)
 	ListDir(virtualPath string) ([]DirEntry, error)
 	Glob(virtualPattern string) ([]string, error)
+}
+
+// ReaderAtFS is an optional extension to SnapshotFS for deterministic binary evaluators
+// that must perform bounded random-access page reads (e.g. multi-GiB offline BoltDB
+// snapshots) without loading the entire file into memory.
+type ReaderAtFS interface {
+	OpenReadOnlyAt(virtualPath string) (r io.ReaderAt, size int64, closer io.Closer, err error)
 }
 
 // Limits configures per-session resource quotas on DirFS.
@@ -273,6 +281,59 @@ func (d *DirFS) ReadFile(virtualPath string) ([]byte, string, error) {
 
 	sum := sha256.Sum256(data)
 	return data, hex.EncodeToString(sum[:]), nil
+}
+
+// OpenReadOnlyAt opens a regular file strictly confined to rootDir in O_RDONLY mode
+// for bounded random-access page reads, verifying SameFile to close TOCTOU races and
+// enforcing the session MaxFiles quota without reading the file into memory.
+func (d *DirFS) OpenReadOnlyAt(virtualPath string) (io.ReaderAt, int64, io.Closer, error) {
+	hostPath, lstatInfo, err := d.resolveConfined(virtualPath)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, 0, nil, fmt.Errorf("only regular files readable: %q", virtualPath)
+	}
+	if lstatInfo.Size() > maxRandomAccessFileBytes {
+		return nil, 0, nil, fmt.Errorf("file %q exceeds max random-access size (%d bytes)", virtualPath, maxRandomAccessFileBytes)
+	}
+
+	d.mu.Lock()
+	if d.usedFiles >= d.limits.MaxFiles {
+		d.mu.Unlock()
+		return nil, 0, nil, fmt.Errorf("file read budget exceeded (%d files)", d.limits.MaxFiles)
+	}
+	d.mu.Unlock()
+
+	f, err := os.Open(hostPath)
+	if err != nil {
+		return nil, 0, nil, d.sanitizePathErr(err, virtualPath)
+	}
+
+	fstatInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, nil, d.sanitizePathErr(err, virtualPath)
+	}
+	if !os.SameFile(lstatInfo, fstatInfo) || !fstatInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, nil, fmt.Errorf("file identity changed or non-regular on open: %q", virtualPath)
+	}
+	if fstatInfo.Size() > maxRandomAccessFileBytes {
+		_ = f.Close()
+		return nil, 0, nil, fmt.Errorf("file %q exceeds max random-access size (%d bytes)", virtualPath, maxRandomAccessFileBytes)
+	}
+
+	d.mu.Lock()
+	if d.usedFiles >= d.limits.MaxFiles {
+		d.mu.Unlock()
+		_ = f.Close()
+		return nil, 0, nil, fmt.Errorf("file read budget exceeded (%d files)", d.limits.MaxFiles)
+	}
+	d.usedFiles++
+	d.mu.Unlock()
+
+	return f, fstatInfo.Size(), f, nil
 }
 
 // ListDir returns regular files and subdirectories (excluding symlinks and special files)

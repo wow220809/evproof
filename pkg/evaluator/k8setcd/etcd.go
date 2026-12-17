@@ -13,7 +13,8 @@ import (
 )
 
 // Compile-time immutable routing key-prefix allowlist.
-// SECURITY INVARIANT: MCP callers can NEVER widen this list or query /registry/secrets/.
+// SECURITY INVARIANT: MCP callers can NEVER widen this list or query /registry/secrets/,
+// /apisix/consumers/, /apisix/ssls/, or /apisix/global_rules/.
 var allowlistedRoutePrefixes = []string{
 	"/registry/traefik.containo.us/ingressroutes/",
 	"/registry/traefik.containo.us/ingressroutetcps/",
@@ -22,6 +23,9 @@ var allowlistedRoutePrefixes = []string{
 	"/registry/ingress/",
 	"/registry/networking.k8s.io/ingresses/",
 	"/registry/configmaps/traefik/",
+	"/apisix/routes/",
+	"/apisix/upstreams/",
+	"/apisix/services/",
 }
 
 const (
@@ -33,9 +37,15 @@ const (
 var k8sProtoMagic = []byte{'k', '8', 's', 0}
 
 // isAllowlistedKey checks whether an etcd key is permitted by the compile-time allowlist.
-// Explicitly denies any key containing "/secrets/" as defense in depth.
+// Explicitly denies any secret/credential/SSL/consumer/init_dir key as defense in depth.
 func isAllowlistedKey(key []byte) (matchedPrefix string, ok bool) {
-	if len(key) == 0 || bytes.Contains(key, []byte("/secrets/")) {
+	if len(key) == 0 ||
+		bytes.Contains(key, []byte("/secrets/")) ||
+		bytes.Contains(key, []byte("/consumers/")) ||
+		bytes.Contains(key, []byte("/ssls/")) ||
+		bytes.Contains(key, []byte("/global_rules/")) ||
+		bytes.Contains(key, []byte("/plugin_configs/")) ||
+		bytes.HasSuffix(key, []byte("/init_dir")) {
 		return "", false
 	}
 	for _, p := range allowlistedRoutePrefixes {
@@ -177,6 +187,24 @@ func decodeAndSanitizeK8sValue(etcdKey, matchedPrefix string, modRev int64, val 
 			obj.Name = v
 		}
 	}
+	if strings.HasPrefix(matchedPrefix, "/apisix/") {
+		sanitizeAPISIXObjectMap(decodedMap)
+		switch matchedPrefix {
+		case "/apisix/routes/":
+			obj.Kind = "APISIXRoute"
+		case "/apisix/upstreams/":
+			obj.Kind = "APISIXUpstream"
+		case "/apisix/services/":
+			obj.Kind = "APISIXService"
+		}
+		if obj.Name == "" {
+			if n, ok := decodedMap["name"].(string); ok && strings.TrimSpace(n) != "" {
+				obj.Name = strings.TrimSpace(n)
+			} else if id, ok := decodedMap["id"].(string); ok && strings.TrimSpace(id) != "" {
+				obj.Name = strings.TrimSpace(id)
+			}
+		}
+	}
 
 	compact, merr := json.Marshal(decodedMap)
 	if merr != nil {
@@ -255,6 +283,58 @@ func isSensitiveHeaderKey(k string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+var apisixSensitiveAuthPlugins = map[string]bool{
+	"key-auth":       true,
+	"basic-auth":     true,
+	"jwt-auth":       true,
+	"hmac-auth":      true,
+	"openid-connect": true,
+	"ldap-auth":      true,
+	"forward-auth":   true,
+	"wolf-rbac":      true,
+	"authz-casbin":   true,
+	"authz-casdoor":  true,
+	"authz-keycloak": true,
+	"cas-auth":       true,
+}
+
+func isAPISIXSecretKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	switch lk {
+	case "key", "password", "pass", "secret", "token", "client_secret", "client_key", "private_key", "cert", "client_cert", "admin_key":
+		return true
+	}
+	return strings.HasSuffix(lk, "_secret") || strings.HasSuffix(lk, "_password") || strings.HasSuffix(lk, "_token") || strings.HasSuffix(lk, "_key")
+}
+
+func sanitizeAPISIXObjectMap(m map[string]any) {
+	if plugins, ok := m["plugins"].(map[string]any); ok {
+		for pname := range plugins {
+			if apisixSensitiveAuthPlugins[strings.ToLower(strings.TrimSpace(pname))] {
+				plugins[pname] = map[string]any{"_redacted": true}
+			}
+		}
+	}
+	redactAPISIXMapRecursive(m)
+}
+
+func redactAPISIXMapRecursive(v any) {
+	switch cur := v.(type) {
+	case map[string]any:
+		for k, val := range cur {
+			if isAPISIXSecretKey(k) {
+				cur[k] = "[REDACTED]"
+				continue
+			}
+			redactAPISIXMapRecursive(val)
+		}
+	case []any:
+		for _, item := range cur {
+			redactAPISIXMapRecursive(item)
+		}
 	}
 }
 

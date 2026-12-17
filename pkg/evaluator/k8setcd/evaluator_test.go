@@ -728,3 +728,82 @@ func TestEvaluateEtcdRoutes_FailureGaps(t *testing.T) {
 		t.Fatalf("expected ETCD_MVCC_DECODE_FAILED + ETCD_ENTRY_DECODE_FAILED, got %+v", a2.CoverageGaps)
 	}
 }
+
+func TestEvaluateEtcdRoutes_APISIXAllowlistSanitizationAndDenylist(t *testing.T) {
+	root := t.TempDir()
+	dbDir := filepath.Join(root, "etcd", "default.etcd", "member", "snap")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	routeJSON := `{"id":"r1","name":"openplatform-route","uris":["/openplatform/v1/*","/openplatform/v2/*"],"hosts":["api-phx-elearning.lixiang.com"],"upstream_id":"u1","plugins":{"proxy-rewrite":{"regex_uri":["^/openplatform/(.*)","/$1"]},"key-auth":{"key":"super-secret-api-key"},"openid-connect":{"client_secret":"oidc-secret-val","client_id":"cid"}}}`
+	upstreamJSON := `{"id":"u1","name":"openplatform-up","scheme":"http","nodes":{"172.21.34.208:8080":1},"pass_host":"pass","tls":{"client_key":"-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----"}}`
+	serviceJSON := `{"id":"s1","name":"openplatform-svc","upstream_id":"u1"}`
+	consumerJSON := `{"username":"admin","plugins":{"key-auth":{"key":"consumer-secret-key"}}}`
+	sslJSON := `{"id":"ssl1","cert":"CERT","key":"PRIVATE_SSL_KEY"}`
+	globalRuleJSON := `{"id":"g1","plugins":{"key-auth":{"key":"global-secret"}}}`
+
+	dbBytes := buildMultiPageBoltDB(t, 4096, false,
+		[]kvPair{
+			{key: makeRevKey(1, 0, false), val: makeMVCCKV("/apisix/routes/init_dir", 1, []byte("init_dir"), false)},
+			{key: makeRevKey(2, 0, false), val: makeMVCCKV("/apisix/routes/r1", 2, []byte(routeJSON), false)},
+			{key: makeRevKey(3, 0, false), val: makeMVCCKV("/apisix/upstreams/u1", 3, []byte(upstreamJSON), false)},
+			{key: makeRevKey(4, 0, false), val: makeMVCCKV("/apisix/services/s1", 4, []byte(serviceJSON), false)},
+		},
+		[]kvPair{
+			{key: makeRevKey(5, 0, false), val: makeMVCCKV("/apisix/consumers/admin", 5, []byte(consumerJSON), false)},
+			{key: makeRevKey(6, 0, false), val: makeMVCCKV("/apisix/ssls/ssl1", 6, []byte(sslJSON), false)},
+			{key: makeRevKey(7, 0, false), val: makeMVCCKV("/apisix/global_rules/g1", 7, []byte(globalRuleJSON), false)},
+		},
+	)
+	if err := os.WriteFile(filepath.Join(dbDir, "db"), dbBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sfs, err := snapshotfs.NewDirFS(root, "apisix-etcd-node", ir.PlaneHostPersisted, snapshotfs.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := ledger.New([]byte("apisix-hmac"))
+
+	// Reject broad /apisix/ or secret prefixes via PrefixFilter.
+	for _, bad := range []string{"/apisix/", "/apisix/consumers/", "/apisix/ssls/", "/apisix/global_rules/"} {
+		if _, err := k8setcd.Evaluate(l, sfs, k8setcd.Options{DBPath: "/etcd/default.etcd/member/snap/db", PrefixFilter: bad}); err == nil {
+			t.Fatalf("expected error for disallowed PrefixFilter %q", bad)
+		}
+	}
+
+	atom, err := k8setcd.Evaluate(l, sfs, k8setcd.Options{DBPath: "/etcd/default.etcd/member/snap/db"})
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	if len(atom.CoverageGaps) != 0 {
+		t.Fatalf("expected 0 gaps (init_dir sentinel must be skipped cleanly), got %+v", atom.CoverageGaps)
+	}
+
+	fmap := make(map[string]any)
+	for _, f := range atom.Facts {
+		fmap[f.Key] = f.Value
+	}
+	rawObjs, _ := json.Marshal(fmap["k8s.etcd.objects"])
+	rawStr := string(rawObjs)
+
+	// Must extract exactly 3 objects: route r1, upstream u1, service s1 (never consumers/ssls/global_rules/init_dir).
+	var objsSlice []map[string]any
+	if err := json.Unmarshal(rawObjs, &objsSlice); err != nil {
+		t.Fatalf("unmarshal k8s.etcd.objects failed: %v", err)
+	}
+	if len(objsSlice) != 3 {
+		t.Fatalf("expected 3 allowlisted APISIX objects, got %d: %s", len(objsSlice), rawStr)
+	}
+	for _, leaked := range []string{"super-secret-api-key", "oidc-secret-val", "consumer-secret-key", "PRIVATE_SSL_KEY", "global-secret", "BEGIN PRIVATE KEY"} {
+		if strings.Contains(rawStr, leaked) {
+			t.Fatalf("SECRET LEAKED (%q) in sanitized APISIX output: %s", leaked, rawStr)
+		}
+	}
+	for _, want := range []string{"openplatform-route", "172.21.34.208:8080", "proxy-rewrite", "APISIXRoute", "APISIXUpstream", "APISIXService"} {
+		if !strings.Contains(rawStr, want) {
+			t.Fatalf("expected %q in APISIX output: %s", want, rawStr)
+		}
+	}
+}

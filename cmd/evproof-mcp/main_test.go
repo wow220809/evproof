@@ -93,8 +93,8 @@ func TestRun_CLIFlagsAndSnapshotLifecycle(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &snapList); err != nil {
 		t.Fatal(err)
 	}
-	if len(snapList.Result.Tools) != 13 {
-		t.Fatalf("expected 13 tools in snapshot CLI mode, got %d", len(snapList.Result.Tools))
+	if len(snapList.Result.Tools) != 17 {
+		t.Fatalf("expected 17 tools in snapshot CLI mode, got %d", len(snapList.Result.Tools))
 	}
 	var callWrap struct {
 		Result struct {

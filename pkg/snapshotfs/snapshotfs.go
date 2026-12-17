@@ -22,13 +22,46 @@ const (
 	DefaultMaxFiles          int   = 256
 	DefaultMaxGlobMatches    int   = 256
 	maxRandomAccessFileBytes int64 = 16 << 30 // 16 GiB cap for read-only random-access binary stores (e.g. etcd snap/db)
+	maxSymlinkHops           int   = 8        // bounded chroot-safe symlink traversal depth
+	maxStatHashBytes         int64 = 64 << 20 // 64 MiB cap for streaming SHA-256 in Stat
 )
 
 // DirEntry describes a single entry in a virtual directory.
 type DirEntry struct {
-	Name  string
-	IsDir bool
-	Size  int64
+	Name       string
+	IsDir      bool
+	Size       int64
+	IsSymlink  bool
+	LinkTarget string
+}
+
+// FileStat describes metadata of a single virtual path without following a leaf symlink
+// (while also reporting chroot-safe resolution details when Type == "symlink").
+type FileStat struct {
+	Exists         bool
+	Path           string
+	Type           string // "file", "dir", "symlink", "other", or "" when !Exists
+	Size           int64
+	Mode           string
+	ModTimeRFC3339 string
+	LinkTarget     string
+	ResolvedPath   string
+	ResolvedType   string
+	ResolvedSize   int64
+	SHA256         string
+	ResolveError   string
+}
+
+// PathResolverFS is an optional extension to SnapshotFS that resolves in-root symlinks
+// to their canonical virtual path (used to enforce sensitive-path checks across symlinks).
+type PathResolverFS interface {
+	ResolvePath(virtualPath string) (resolvedVirtualPath string, err error)
+}
+
+// StatFS is an optional extension to SnapshotFS that reports lstat + chroot-safe symlink
+// resolution metadata without opening or hashing target file contents.
+type StatFS interface {
+	Stat(virtualPath string) (FileStat, error)
 }
 
 // SnapshotFS is the minimal, read-only, root-confined virtual filesystem interface
@@ -57,8 +90,9 @@ type Limits struct {
 }
 
 // DirFS implements SnapshotFS backed by a local read-only directory tree.
-// It resolves rootDir once at construction and refuses symlinks on EVERY component
-// beneath rootDir, preventing traversal or symlink escape to the host filesystem.
+// It resolves rootDir once at construction and confines every path walk and
+// symlink resolution strictly beneath rootDir (chroot semantics), preventing
+// traversal or symlink escape to the host filesystem.
 type DirFS struct {
 	rootReal string
 	rootID   string
@@ -185,43 +219,223 @@ func (d *DirFS) sanitizePathErr(err error, virtualPath string) error {
 	return err
 }
 
-// resolveConfined walks each component beneath d.rootReal using os.Lstat, refusing
-// any symlink (intermediate or leaf) fail-closed.
-func (d *DirFS) resolveConfined(virtualPath string) (hostPath string, lstatInfo os.FileInfo, err error) {
-	parts, _, err := splitVirtualPath(virtualPath)
+// resolveConfined walks virtualPath beneath d.rootReal using os.Lstat with chroot-safe
+// in-root symlink resolution: guest-absolute symlinks re-anchor to d.rootReal, relative
+// symlinks are resolved against the current virtual directory, ".." underflow above "/"
+// fails closed, hop count is capped at maxSymlinkHops, and dangling/masked symlinks
+// return a distinct non-os.ErrNotExist error so callers never confuse them with absent files.
+func (d *DirFS) resolveConfined(virtualPath string) (hostPath string, resolvedVirtual string, lstatInfo os.FileInfo, err error) {
+	parts, cleanPath, err := splitVirtualPath(virtualPath)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
-	cur := d.rootReal
 	if len(parts) == 0 {
-		info, err := os.Lstat(cur)
+		info, err := os.Lstat(d.rootReal)
 		if err != nil {
-			return "", nil, d.sanitizePathErr(err, "/")
+			return "", "", nil, d.sanitizePathErr(err, "/")
 		}
-		return cur, info, nil
+		return d.rootReal, "/", info, nil
 	}
-	for i, seg := range parts {
-		cur = filepath.Join(cur, seg)
-		vstep := "/" + strings.Join(parts[:i+1], "/")
-		info, err := os.Lstat(cur)
-		if err != nil {
-			return "", nil, d.sanitizePathErr(err, vstep)
+
+	curParts := make([]string, 0, len(parts))
+	queue := make([]string, len(parts))
+	copy(queue, parts)
+	hops := 0
+	// symRemain tracks how many leading segments in queue came from a symlink target
+	// expansion. Missing segments with symRemain > 0 are genuine dangling symlinks
+	// (distinct non-os.ErrNotExist error); missing caller segments beneath a valid
+	// intermediate symlink (e.g. usrmerge /lib -> usr/lib) preserve os.ErrNotExist.
+	symRemain := 0
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		fromSymlink := symRemain > 0
+		if symRemain > 0 {
+			symRemain--
 		}
+
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(curParts) == 0 {
+				return "", "", nil, fmt.Errorf("symlink target escapes snapshot root at %q", cleanPath)
+			}
+			curParts = curParts[:len(curParts)-1]
+			continue
+		}
+
+		nextParts := append(append([]string(nil), curParts...), seg)
+		hostStep := d.joinRoot(nextParts)
+		info, lerr := os.Lstat(hostStep)
+		if lerr != nil {
+			if fromSymlink && os.IsNotExist(lerr) {
+				// Distinct non-os.ErrNotExist error so callers (e.g. k8snode masked systemd
+				// units -> /dev/null) fail closed instead of falling through.
+				return "", "", nil, fmt.Errorf("dangling symlink at %q: target does not exist inside snapshot root", cleanPath)
+			}
+			return "", "", nil, d.sanitizePathErr(lerr, cleanPath)
+		}
+
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", nil, fmt.Errorf("symlink refused at %q", vstep)
+			hops++
+			if hops > maxSymlinkHops {
+				return "", "", nil, fmt.Errorf("symlink depth limit (%d) exceeded at %q", maxSymlinkHops, cleanPath)
+			}
+			target, rerr := os.Readlink(hostStep)
+			if rerr != nil {
+				return "", "", nil, d.sanitizePathErr(rerr, cleanPath)
+			}
+			if target == "" || len(target) > 4096 || strings.ContainsRune(target, '\x00') || strings.ContainsRune(target, '\\') {
+				return "", "", nil, fmt.Errorf("invalid symlink target at %q", cleanPath)
+			}
+			tParts := strings.Split(target, "/")
+			if strings.HasPrefix(target, "/") {
+				curParts = nil
+			}
+			newQueue := make([]string, 0, len(tParts)+len(queue))
+			newQueue = append(newQueue, tParts...)
+			newQueue = append(newQueue, queue...)
+			queue = newQueue
+			symRemain += len(tParts)
+			continue
 		}
-		if i < len(parts)-1 && !info.IsDir() {
-			return "", nil, fmt.Errorf("non-directory intermediate component at %q", vstep)
+
+		if len(queue) > 0 && !info.IsDir() {
+			return "", "", nil, fmt.Errorf("non-directory intermediate component at %q", cleanPath)
 		}
+		curParts = nextParts
 		lstatInfo = info
 	}
-	return cur, lstatInfo, nil
+
+	hostPath = d.joinRoot(curParts)
+	if len(curParts) == 0 {
+		info, err := os.Lstat(d.rootReal)
+		if err != nil {
+			return "", "", nil, d.sanitizePathErr(err, cleanPath)
+		}
+		lstatInfo = info
+		resolvedVirtual = "/"
+	} else {
+		resolvedVirtual = "/" + strings.Join(curParts, "/")
+	}
+
+	// Defense-in-depth containment check.
+	if hostPath != d.rootReal && !strings.HasPrefix(hostPath, d.rootReal+string(filepath.Separator)) {
+		return "", "", nil, fmt.Errorf("resolved path escapes snapshot root at %q", cleanPath)
+	}
+	return hostPath, resolvedVirtual, lstatInfo, nil
+}
+
+func (d *DirFS) joinRoot(parts []string) string {
+	if len(parts) == 0 {
+		return d.rootReal
+	}
+	all := make([]string, 0, len(parts)+1)
+	all = append(all, d.rootReal)
+	all = append(all, parts...)
+	return filepath.Join(all...)
+}
+
+func (d *DirFS) sanitizeLinkTarget(target string) string {
+	if d.rootReal != "" && strings.Contains(target, d.rootReal) {
+		return strings.ReplaceAll(target, d.rootReal, "<snapshot-root>")
+	}
+	return target
+}
+
+// ResolvePath resolves in-root symlinks for virtualPath and returns the canonical virtual path.
+func (d *DirFS) ResolvePath(virtualPath string) (string, error) {
+	_, resolved, _, err := d.resolveConfined(virtualPath)
+	return resolved, err
+}
+
+// Stat returns lstat metadata for virtualPath (without following a leaf symlink), plus
+// chroot-safe resolution details for symlinks. File hashing is handled by ObserveStat.
+func (d *DirFS) Stat(virtualPath string) (FileStat, error) {
+	parts, cleanPath, err := splitVirtualPath(virtualPath)
+	if err != nil {
+		return FileStat{}, err
+	}
+
+	var hostPath string
+	var linfo os.FileInfo
+	if len(parts) == 0 {
+		hostPath = d.rootReal
+		linfo, err = os.Lstat(hostPath)
+		if err != nil {
+			return FileStat{}, d.sanitizePathErr(err, "/")
+		}
+	} else {
+		parentVirtual := "/"
+		if len(parts) > 1 {
+			parentVirtual = "/" + strings.Join(parts[:len(parts)-1], "/")
+		}
+		parentHost, _, parentInfo, perr := d.resolveConfined(parentVirtual)
+		if perr != nil {
+			if os.IsNotExist(perr) {
+				return FileStat{Exists: false, Path: cleanPath}, nil
+			}
+			return FileStat{}, perr
+		}
+		if !parentInfo.IsDir() {
+			return FileStat{Exists: false, Path: cleanPath}, nil
+		}
+		hostPath = filepath.Join(parentHost, parts[len(parts)-1])
+		linfo, err = os.Lstat(hostPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return FileStat{Exists: false, Path: cleanPath}, nil
+			}
+			return FileStat{}, d.sanitizePathErr(err, cleanPath)
+		}
+	}
+
+	st := FileStat{
+		Exists:         true,
+		Path:           cleanPath,
+		Size:           linfo.Size(),
+		Mode:           linfo.Mode().String(),
+		ModTimeRFC3339: linfo.ModTime().UTC().Format("2006-01-02T15:04:05Z"),
+	}
+
+	switch {
+	case linfo.Mode()&os.ModeSymlink != 0:
+		st.Type = "symlink"
+		if rawTarget, rerr := os.Readlink(hostPath); rerr == nil {
+			st.LinkTarget = d.sanitizeLinkTarget(rawTarget)
+		}
+		_, resolvedVirt, resolvedInfo, rerr := d.resolveConfined(cleanPath)
+		if rerr != nil {
+			st.ResolveError = rerr.Error()
+		} else {
+			st.ResolvedPath = resolvedVirt
+			switch {
+			case resolvedInfo.IsDir():
+				st.ResolvedType = "dir"
+			case resolvedInfo.Mode().IsRegular():
+				st.ResolvedType = "file"
+				st.ResolvedSize = resolvedInfo.Size()
+			default:
+				st.ResolvedType = "other"
+			}
+		}
+	case linfo.IsDir():
+		st.Type = "dir"
+	case linfo.Mode().IsRegular():
+		st.Type = "file"
+	default:
+		st.Type = "other"
+	}
+
+	return st, nil
 }
 
 // ReadFile reads a bounded regular file confined to rootDir, verifies SameFile to close
 // TOCTOU races, updates session budgets, and returns the raw bytes + lowercase SHA-256 hex.
 func (d *DirFS) ReadFile(virtualPath string) ([]byte, string, error) {
-	hostPath, lstatInfo, err := d.resolveConfined(virtualPath)
+	hostPath, _, lstatInfo, err := d.resolveConfined(virtualPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -287,7 +501,7 @@ func (d *DirFS) ReadFile(virtualPath string) ([]byte, string, error) {
 // for bounded random-access page reads, verifying SameFile to close TOCTOU races and
 // enforcing the session MaxFiles quota without reading the file into memory.
 func (d *DirFS) OpenReadOnlyAt(virtualPath string) (io.ReaderAt, int64, io.Closer, error) {
-	hostPath, lstatInfo, err := d.resolveConfined(virtualPath)
+	hostPath, _, lstatInfo, err := d.resolveConfined(virtualPath)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -336,10 +550,11 @@ func (d *DirFS) OpenReadOnlyAt(virtualPath string) (io.ReaderAt, int64, io.Close
 	return f, fstatInfo.Size(), f, nil
 }
 
-// ListDir returns regular files and subdirectories (excluding symlinks and special files)
-// in deterministic lexicographical order.
+// ListDir returns regular files, subdirectories, and symlinks (excluding device/socket
+// special files) in deterministic lexicographical order. Symlinks have IsSymlink=true,
+// IsDir=false, and LinkTarget populated.
 func (d *DirFS) ListDir(virtualPath string) ([]DirEntry, error) {
-	hostPath, info, err := d.resolveConfined(virtualPath)
+	hostPath, _, info, err := d.resolveConfined(virtualPath)
 	if err != nil {
 		return nil, err
 	}
@@ -352,15 +567,22 @@ func (d *DirFS) ListDir(virtualPath string) ([]DirEntry, error) {
 	}
 	out := make([]DirEntry, 0, len(entries))
 	for _, ent := range entries {
-		mode := ent.Type()
-		if mode&os.ModeSymlink != 0 {
-			continue
-		}
-		if !mode.IsDir() && !mode.IsRegular() {
-			continue
-		}
 		fi, err := os.Lstat(filepath.Join(hostPath, ent.Name()))
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || (!fi.IsDir() && !fi.Mode().IsRegular()) {
+		if err != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, _ := os.Readlink(filepath.Join(hostPath, ent.Name()))
+			out = append(out, DirEntry{
+				Name:       ent.Name(),
+				IsDir:      false,
+				Size:       fi.Size(),
+				IsSymlink:  true,
+				LinkTarget: d.sanitizeLinkTarget(target),
+			})
+			continue
+		}
+		if !fi.IsDir() && !fi.Mode().IsRegular() {
 			continue
 		}
 		out = append(out, DirEntry{
@@ -373,8 +595,9 @@ func (d *DirFS) ListDir(virtualPath string) ([]DirEntry, error) {
 	return out, nil
 }
 
-// Glob performs a root-confined, symlink-refusing segment-by-segment path.Match
-// walk with a fail-closed MaxGlobMatches cap, returning sorted virtual paths.
+// Glob performs a root-confined segment-by-segment path.Match walk with a fail-closed
+// MaxGlobMatches cap, returning sorted virtual paths. Symlinks are included/traversed
+// only when they resolve safely inside snapshot root (dangling or escaping symlinks are skipped).
 func (d *DirFS) Glob(virtualPattern string) ([]string, error) {
 	parts, _, err := splitVirtualPath(virtualPattern)
 	if err != nil {
@@ -403,19 +626,32 @@ func (d *DirFS) Glob(virtualPattern string) ([]string, error) {
 				continue
 			}
 			for _, ent := range entries {
-				if !isLast && !ent.IsDir {
-					continue
-				}
 				matched, err := path.Match(pat, ent.Name)
 				if err != nil {
 					return nil, err
 				}
-				if matched {
-					joined := path.Join(base, ent.Name)
-					next = append(next, joined)
-					if len(next) > d.limits.MaxGlobMatches {
-						return nil, fmt.Errorf("glob %q exceeds max matches (%d)", virtualPattern, d.limits.MaxGlobMatches)
+				if !matched {
+					continue
+				}
+				joined := path.Join(base, ent.Name)
+				if ent.IsSymlink {
+					_, _, rinfo, rerr := d.resolveConfined(joined)
+					if rerr != nil {
+						// Dangling, looping, or escaping symlink is skipped.
+						continue
 					}
+					if !isLast && !rinfo.IsDir() {
+						continue
+					}
+					if isLast && !rinfo.IsDir() && !rinfo.Mode().IsRegular() {
+						continue
+					}
+				} else if !isLast && !ent.IsDir {
+					continue
+				}
+				next = append(next, joined)
+				if len(next) > d.limits.MaxGlobMatches {
+					return nil, fmt.Errorf("glob %q exceeds max matches (%d)", virtualPattern, d.limits.MaxGlobMatches)
 				}
 			}
 		}

@@ -18,9 +18,11 @@ const (
 )
 
 type dirProvenanceEntry struct {
-	Name  string `json:"name"`
-	IsDir bool   `json:"is_dir"`
-	Size  int64  `json:"size"`
+	Name       string `json:"name"`
+	IsDir      bool   `json:"is_dir"`
+	Size       int64  `json:"size"`
+	IsSymlink  bool   `json:"is_symlink,omitempty"`
+	LinkTarget string `json:"link_target,omitempty"`
 }
 
 type dirProvenancePayload struct {
@@ -73,15 +75,23 @@ func ObserveDirListing(w ledger.Writer, sfs SnapshotFS, virtualPath string, offs
 		if entries[i].IsDir != entries[j].IsDir {
 			return !entries[i].IsDir && entries[j].IsDir
 		}
+		if entries[i].IsSymlink != entries[j].IsSymlink {
+			return !entries[i].IsSymlink && entries[j].IsSymlink
+		}
+		if entries[i].LinkTarget != entries[j].LinkTarget {
+			return entries[i].LinkTarget < entries[j].LinkTarget
+		}
 		return entries[i].Size < entries[j].Size
 	})
 
 	provEntries := make([]dirProvenanceEntry, len(entries))
 	for i, e := range entries {
 		provEntries[i] = dirProvenanceEntry{
-			Name:  e.Name,
-			IsDir: e.IsDir,
-			Size:  e.Size,
+			Name:       e.Name,
+			IsDir:      e.IsDir,
+			Size:       e.Size,
+			IsSymlink:  e.IsSymlink,
+			LinkTarget: e.LinkTarget,
 		}
 	}
 	provBytes, err := json.Marshal(dirProvenancePayload{
@@ -111,11 +121,16 @@ func ObserveDirListing(w ledger.Writer, sfs SnapshotFS, virtualPath string, offs
 
 	entriesVal := make([]any, len(selected))
 	for i, e := range selected {
-		entriesVal[i] = map[string]any{
+		m := map[string]any{
 			"name":   e.Name,
 			"is_dir": e.IsDir,
 			"size":   e.Size,
 		}
+		if e.IsSymlink {
+			m["is_symlink"] = true
+			m["link_target"] = e.LinkTarget
+		}
+		entriesVal[i] = m
 	}
 
 	observed := len(selected) > 0

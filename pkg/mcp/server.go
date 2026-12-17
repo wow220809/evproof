@@ -25,17 +25,23 @@ const (
 	MaxRequestLineBytes = 4 << 20 // 4 MiB hard cap per JSON-RPC line
 	ProtocolVersion     = "2024-11-05"
 	ServerName          = "evproof-mcp"
-	ServerVersion       = "0.4.0"
+	ServerVersion       = "0.5.0"
 
-	maxDiskReadLines    = 500
-	defaultDiskReadLine = 100
-	maxDirEntriesLimit  = 200
-	defaultDirEntries   = 100
-	maxGlobMatchesLimit = 200
-	defaultGlobMatches  = 100
-	maxServiceDirsArg   = 16
-	maxEtcdLimitArg     = 200
-	defaultEtcdLimitArg = 50
+	maxDiskReadLines      = 500
+	defaultDiskReadLine   = 100
+	maxDirEntriesLimit    = 200
+	defaultDirEntries     = 100
+	maxGlobMatchesLimit   = 200
+	defaultGlobMatches    = 100
+	maxGrepMatchesArg     = 200
+	defaultGrepMatchesArg = 50
+	maxGrepDepthArg       = 6
+	defaultGrepDepthArg   = 3
+	maxGrepContextArg     = 3
+	maxPkgPatternsArg     = 50
+	maxServiceDirsArg     = 16
+	maxEtcdLimitArg       = 200
+	defaultEtcdLimitArg   = 50
 )
 
 // Server is a minimal, zero-dependency stdio MCP (JSON-RPC 2.0) server.
@@ -43,10 +49,10 @@ const (
 // By default (NewServer / NewServerWithCatalog), Server holds ONLY a read-only
 // ledger.Reader, PolicyRegistry, and optional CapabilityCatalog.
 // When an operator explicitly binds a root-confined read-only SnapshotFS and
-// session ledger.Writer via NewServerWithOptions, the 8 built-in deterministic
+// session ledger.Writer via NewServerWithOptions, the 12 built-in deterministic
 // snapshot tools (nginx/sshd/redis/k8snode_eval_config, k8setcd_eval_routes,
-// disk_list_dir, disk_glob, and disk_read_range) are exposed and append verified
-// atoms to the in-memory session ledger.
+// disk_list_dir, disk_glob, disk_stat, disk_grep, disk_pkg_info, disk_pe_meta,
+// and disk_read_range) are exposed and append verified atoms to the session ledger.
 type Server struct {
 	reader   ledger.Reader
 	writer   ledger.Writer
@@ -423,7 +429,7 @@ func (s *Server) toolSpecs() []toolSpec {
 			},
 			toolSpec{
 				Name:        "disk_list_dir",
-				Description: "List regular files and subdirectories (excluding symlinks) inside a virtual directory of the mounted read-only SnapshotFS with bounded pagination, appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
+				Description: "List regular files, subdirectories, and symlinks (with link targets) inside a virtual directory of the mounted read-only SnapshotFS with bounded pagination, appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
 				InputSchema: map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
@@ -437,7 +443,7 @@ func (s *Server) toolSpecs() []toolSpec {
 			},
 			toolSpec{
 				Name:        "disk_glob",
-				Description: "Match virtual paths inside the mounted read-only SnapshotFS using path.Match glob segments (refusing symlinks and failing closed if matches exceed SnapshotFS MaxGlobMatches), appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
+				Description: "Match virtual paths inside the mounted read-only SnapshotFS using path.Match glob segments (following chroot-safe in-root symlinks, skipping dangling/escaping symlinks, and failing closed if matches exceed SnapshotFS MaxGlobMatches), appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
 				InputSchema: map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
@@ -446,6 +452,60 @@ func (s *Server) toolSpecs() []toolSpec {
 						"max_matches": map[string]any{"type": "integer", "minimum": 1, "maximum": maxGlobMatchesLimit, "description": "Maximum matched paths to return (default 100, max 200)"},
 					},
 					"required": []string{"pattern"},
+				},
+			},
+			toolSpec{
+				Name:        "disk_stat",
+				Description: "Inspect lstat metadata, chroot-safe symlink resolution details, and bounded streaming SHA-256 (<= 64 MiB) for a virtual path inside the mounted read-only SnapshotFS, appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path": map[string]any{"type": "string", "description": "Virtual path inside the mounted SnapshotFS (e.g. /etc/os-release or /etc/nginx/conf.d/frappe-bench.conf)"},
+					},
+					"required": []string{"path"},
+				},
+			},
+			toolSpec{
+				Name:        "disk_grep",
+				Description: "Run a bounded, read-only streaming RE2 regex search over a file (including >1 MiB files) or directory tree inside the mounted SnapshotFS with secret redaction and PEM/shadow refusal, appending an observed_raw_excerpt EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path":             map[string]any{"type": "string", "description": "Virtual file or directory path inside the mounted SnapshotFS"},
+						"pattern":          map[string]any{"type": "string", "description": "RE2 regular expression pattern (max 512 bytes)"},
+						"case_insensitive": map[string]any{"type": "boolean", "description": "Perform case-insensitive matching (default false)"},
+						"context_lines":    map[string]any{"type": "integer", "minimum": 0, "maximum": maxGrepContextArg, "description": "Before/after context lines per match (default 0, max 3)"},
+						"max_matches":      map[string]any{"type": "integer", "minimum": 1, "maximum": maxGrepMatchesArg, "description": "Maximum matches to return (default 50, max 200)"},
+						"max_depth":        map[string]any{"type": "integer", "minimum": 0, "maximum": maxGrepDepthArg, "description": "Maximum subdirectory recursion depth when path is a directory (default 3, max 6)"},
+					},
+					"required": []string{"path", "pattern"},
+				},
+			},
+			toolSpec{
+				Name:        "disk_pkg_info",
+				Description: "Stream-parse Debian/Ubuntu dpkg status database (bypassing 1 MiB ReadFile limits) to extract exact installed package versions and status, appending a proven_present EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"packages":    map[string]any{"type": "array", "minItems": 1, "maxItems": maxPkgPatternsArg, "items": map[string]any{"type": "string"}, "description": "Package names or path.Match globs to query (e.g. [\"nginx*\", \"openssl\"])"},
+						"status_path": map[string]any{"type": "string", "description": "Virtual path to dpkg status file (default /var/lib/dpkg/status)"},
+					},
+					"required": []string{"packages"},
+				},
+			},
+			toolSpec{
+				Name:        "disk_pe_meta",
+				Description: "Extract read-only Windows PE (.dll/.exe/.sys) binary metadata (streaming SHA-256, machine arch, timestamp, and RT_VERSION FileVersion/ProductVersion/StringFileInfo) without returning raw binary bytes, appending a proven_present EvidenceAtom to the session Ledger.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path": map[string]any{"type": "string", "description": "Virtual path to PE binary inside the mounted SnapshotFS (e.g. /Windows/Microsoft.NET/Framework64/v4.0.30319/System.Web.dll)"},
+					},
+					"required": []string{"path"},
 				},
 			},
 			toolSpec{
@@ -556,7 +616,8 @@ func (s *Server) callTool(params toolCallParams) (toolCallResult, *rpcError) {
 		}
 		return jsonTextResult(report, false)
 
-	case "nginx_eval_config", "sshd_eval_config", "redis_eval_config", "k8snode_eval_config", "k8setcd_eval_routes", "disk_list_dir", "disk_glob", "disk_read_range":
+	case "nginx_eval_config", "sshd_eval_config", "redis_eval_config", "k8snode_eval_config", "k8setcd_eval_routes",
+		"disk_list_dir", "disk_glob", "disk_stat", "disk_grep", "disk_pkg_info", "disk_pe_meta", "disk_read_range":
 		if !s.snapshotEnabled() {
 			return toolCallResult{}, &rpcError{
 				Code:    -32602,
@@ -787,6 +848,118 @@ func (s *Server) callSnapshotTool(params toolCallParams) (toolCallResult, *rpcEr
 			maxMatches = *args.MaxMatches
 		}
 		atom, err := snapshotfs.ObserveGlob(s.writer, s.snapshot, cleanPattern, maxMatches)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "disk_stat":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, false); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid disk_stat arguments: " + err.Error()}
+		}
+		cleanPath, err := snapshotfs.ValidateVirtualPath(args.Path)
+		if err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid path: " + err.Error()}
+		}
+		atom, err := snapshotfs.ObserveStat(s.writer, s.snapshot, cleanPath)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "disk_grep":
+		var args struct {
+			Path            string `json:"path"`
+			Pattern         string `json:"pattern"`
+			CaseInsensitive bool   `json:"case_insensitive"`
+			ContextLines    *int   `json:"context_lines"`
+			MaxMatches      *int   `json:"max_matches"`
+			MaxDepth        *int   `json:"max_depth"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, false); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid disk_grep arguments: " + err.Error()}
+		}
+		cleanPath, err := snapshotfs.ValidateVirtualPath(args.Path)
+		if err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid path: " + err.Error()}
+		}
+		if args.Pattern == "" {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "pattern must be non-empty"}
+		}
+		ctxLines := 0
+		if args.ContextLines != nil {
+			if *args.ContextLines < 0 || *args.ContextLines > maxGrepContextArg {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("context_lines must be between 0 and %d", maxGrepContextArg)}
+			}
+			ctxLines = *args.ContextLines
+		}
+		maxMatches := defaultGrepMatchesArg
+		if args.MaxMatches != nil {
+			if *args.MaxMatches < 1 || *args.MaxMatches > maxGrepMatchesArg {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("max_matches must be between 1 and %d", maxGrepMatchesArg)}
+			}
+			maxMatches = *args.MaxMatches
+		}
+		maxDepth := defaultGrepDepthArg
+		if args.MaxDepth != nil {
+			if *args.MaxDepth < 0 || *args.MaxDepth > maxGrepDepthArg {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("max_depth must be between 0 and %d", maxGrepDepthArg)}
+			}
+			maxDepth = *args.MaxDepth
+		}
+		atom, err := snapshotfs.ObserveGrep(s.writer, s.snapshot, snapshotfs.GrepOptions{
+			Path:            cleanPath,
+			Pattern:         args.Pattern,
+			CaseInsensitive: args.CaseInsensitive,
+			ContextLines:    ctxLines,
+			MaxMatches:      maxMatches,
+			MaxDepth:        maxDepth,
+		})
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "disk_pkg_info":
+		var args struct {
+			Packages   []string `json:"packages"`
+			StatusPath *string  `json:"status_path"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, false); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid disk_pkg_info arguments: " + err.Error()}
+		}
+		if len(args.Packages) == 0 || len(args.Packages) > maxPkgPatternsArg {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("packages must contain between 1 and %d items", maxPkgPatternsArg)}
+		}
+		opts := snapshotfs.PkgInfoOptions{Packages: args.Packages}
+		if args.StatusPath != nil {
+			clean, err := snapshotfs.ValidateVirtualPath(*args.StatusPath)
+			if err != nil {
+				return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid status_path: " + err.Error()}
+			}
+			opts.StatusPath = clean
+		}
+		atom, err := snapshotfs.ObservePkgInfo(s.writer, s.snapshot, opts)
+		if err != nil {
+			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
+		}
+		return jsonTextResult(atom, false)
+
+	case "disk_pe_meta":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := decodeStrictObject(params.Arguments, &args, false); err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid disk_pe_meta arguments: " + err.Error()}
+		}
+		cleanPath, err := snapshotfs.ValidateVirtualPath(args.Path)
+		if err != nil {
+			return toolCallResult{}, &rpcError{Code: -32602, Message: "invalid path: " + err.Error()}
+		}
+		atom, err := snapshotfs.ObservePEMeta(s.writer, s.snapshot, cleanPath)
 		if err != nil {
 			return jsonTextResult(map[string]any{"tool": params.Name, "error": err.Error()}, true)
 		}

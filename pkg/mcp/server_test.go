@@ -333,8 +333,8 @@ func TestMCPServer_SnapshotToolsClosedLoop(t *testing.T) {
 	if err := json.Unmarshal(out1.Bytes(), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResp.Result.Tools) != 13 {
-		t.Fatalf("expected 13 tools in snapshot mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 17 {
+		t.Fatalf("expected 17 tools in snapshot mode, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
 	}
 
 	// Step 2: Run all 4 evaluators + disk_list_dir + disk_glob + disk_read_range and parse returned EvidenceAtoms.

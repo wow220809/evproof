@@ -48,6 +48,15 @@ func ObserveRawExcerpt(w ledger.Writer, sfs SnapshotFS, virtualPath string, star
 	if isSensitivePath(cleanPath) {
 		return ir.EvidenceAtom{}, fmt.Errorf("refused sensitive path %q: use a typed secret evaluator instead of raw excerpt inspection", cleanPath)
 	}
+	if resolver, ok := sfs.(PathResolverFS); ok {
+		resolvedPath, rerr := resolver.ResolvePath(cleanPath)
+		if rerr != nil {
+			return ir.EvidenceAtom{}, rerr
+		}
+		if isSensitivePath(resolvedPath) {
+			return ir.EvidenceAtom{}, fmt.Errorf("refused sensitive symlink target for %q: use a typed secret evaluator instead of raw excerpt inspection", cleanPath)
+		}
+	}
 
 	data, shaHex, err := sfs.ReadFile(cleanPath)
 	if err != nil {
